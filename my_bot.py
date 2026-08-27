@@ -34,15 +34,22 @@ logger = logging.getLogger(__name__)
 
 # ─── Web Service Health Check Server ─────────────────────────────────────────
 class HealthCheckHandler(BaseHTTPRequestHandler):
-    """Responds to Render/Koyeb HTTP health checks and keep-alive pings."""
-    def do_GET(self):
+    """Responds to Render/Koyeb HTTP health checks and keep-alive pings (GET & HEAD)."""
+    def _send_ok(self):
         self.send_response(200)
         self.send_header("Content-type", "text/plain")
         self.end_headers()
+
+    def do_GET(self):
+        self._send_ok()
         self.wfile.write(b"Bot is online and healthy!")
 
+    def do_HEAD(self):
+        # Fixes 501 Not Implemented error for HEAD requests from monitoring bots
+        self._send_ok()
+
     def log_message(self, format, *args):
-        # Suppress routine GET ping logs to keep the console readable
+        # Suppress routine ping logs to keep the console clean
         return
 
 def start_health_server():
@@ -277,7 +284,7 @@ def main() -> None:
     app.add_error_handler(error_handler)
 
     logger.info("Bot polling is active…")
-    # drop_pending_updates=True clears old Railway hooks and conflict states
+    # drop_pending_updates=True clears old conflicts and webhooks
     app.run_polling(
         allowed_updates=Update.ALL_TYPES,
         drop_pending_updates=True
