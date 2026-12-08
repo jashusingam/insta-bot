@@ -1,7 +1,7 @@
-downloads/cookies.txt
-downloads/.usage.json
-downloads/*.mp4
-downloads/*.mp3
+downloads/
+instagram_cookies.txt
+COOKIES_TXT
+*cookies*.txt
 bot.log
 .env
 venv/
