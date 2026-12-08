@@ -3,7 +3,6 @@ download_handler.py — Download engine for Instagram and Twitter/X
 Handles Reels/videos, single photos, multi-photo carousels, mixed photo+video carousels,
 attached photo-post background music, Render Secret File / env cookie resolution,
 daily quota, progress, and guaranteed cleanup.
-
 """
 
 import asyncio
