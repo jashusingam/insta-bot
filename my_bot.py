@@ -1,48 +1,52 @@
 """
-Advanced Instagram & Twitter/X Downloader Telegram Bot
-my_bot.py — Main entry point (Render / Koyeb compatible with background health server)
-Supports: videos (HD/SD/Audio), single photos, carousels (photos, videos, mixed)
+bot.py — Instagram & Twitter/X Media Downloader Telegram Bot (python-telegram-bot v22)
+Supports Reels, Single Photos, Carousels (Photos & Mixed), and Photo-Post Background Music.
 """
 
+import asyncio
+import html
+import logging
 import os
 import sys
-import html
-import time
-import shutil
-import logging
-import asyncio
 import threading
+import time
 from contextlib import ExitStack
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from telegram import Update, BotCommand, InputMediaPhoto, InputMediaVideo
+from telegram import BotCommand, InputMediaPhoto, InputMediaVideo, Update
+from telegram.error import BadRequest, RetryAfter
 from telegram.ext import (
     Application,
-    CommandHandler,
-    MessageHandler,
     CallbackQueryHandler,
-    filters,
+    CommandHandler,
     ContextTypes,
+    MessageHandler,
+    filters,
 )
-from download_handler import DownloadHandler
-from metadata_handler import MetadataHandler
 
-# ─── Logging ────────────────────────────────────────────────────────────────
+from download_handler import (
+    TELEGRAM_MAX_FILE_MB,
+    TELEGRAM_MAX_PHOTO_MB,
+    DownloadHandler,
+    resolve_cookies_file,
+)
+from metadata_handler import MetadataHandler, classify_error
+
+# ─── Logging ──────────────────────────────────────────────────────────────────
 logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
     level=logging.INFO,
     handlers=[logging.FileHandler("bot.log"), logging.StreamHandler(sys.stdout)],
 )
-# httpx logs full request URLs at INFO level, and Telegram API URLs contain the
-# bot token. Keep these loggers quiet so the token never lands in logs.
 logging.getLogger("httpx").setLevel(logging.WARNING)
-logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
-# ─── Web Service Health Check Server ─────────────────────────────────────────
+
+# ─── Web Service Health Check Server ──────────────────────────────────────────
 class HealthCheckHandler(BaseHTTPRequestHandler):
     """Responds to Render/Koyeb HTTP health checks and keep-alive pings (GET & HEAD)."""
+
     def _send_ok(self):
         self.send_response(200)
         self.send_header("Content-type", "text/plain")
@@ -53,470 +57,532 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         self.wfile.write(b"Bot is online and healthy!")
 
     def do_HEAD(self):
-        # Fixes 501 Not Implemented error for HEAD requests from monitoring bots
         self._send_ok()
 
     def log_message(self, format, *args):
-        return  # suppress routine ping logs
+        return
+
 
 def start_health_server():
     port = int(os.getenv("PORT", 10000))
     server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
-    logger.info(f"Health check server running on port {port}")
+    logger.info("Health check server running on port %d", port)
     server.serve_forever()
 
-# ─── Config & Validation ────────────────────────────────────────────────────
+
+# ─── Config & Validation ──────────────────────────────────────────────────────
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 if not BOT_TOKEN or BOT_TOKEN == "YOUR_BOT_TOKEN_HERE":
     logger.error("CRITICAL: BOT_TOKEN environment variable is missing or invalid!")
     sys.exit(1)
 
-def _load_allowed_users() -> set:
-    """ALLOWED_USERS env var (comma-separated IDs) overrides the built-in default list."""
-    raw = os.getenv("ALLOWED_USERS", "").strip()
-    if raw:
-        try:
-            return {int(x) for x in raw.replace(" ", "").split(",") if x}
-        except ValueError:
-            logger.error("ALLOWED_USERS is malformed; falling back to the default list.")
-    return {1362997526, 7509064576, 1531684547}
+_allowed_env = os.getenv("ALLOWED_USERS", "").strip()
+if _allowed_env:
+    ALLOWED_USERS = {int(x.strip()) for x in _allowed_env.split(",") if x.strip().isdigit()}
+else:
+    ALLOWED_USERS = {1362997526, 7509064576, 1531684547}
 
-ALLOWED_USERS = _load_allowed_users()
-MAX_DAILY_MB  = int(os.getenv("MAX_DAILY_MB", "1024"))
-MAX_PARALLEL  = int(os.getenv("MAX_PARALLEL_DOWNLOADS", "2"))
+MAX_DAILY_MB = int(os.getenv("MAX_DAILY_MB", "1024"))
+MAX_CONCURRENT_DOWNLOADS = int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "2"))
 DOWNLOADS_DIR = "downloads"
-COOKIES_FILE  = os.path.join(DOWNLOADS_DIR, "cookies.txt")
-
-# Telegram bot upload limits
-MAX_VIDEO_MB = 49      # bots can upload up to 50 MB
-MAX_PHOTO_MB = 10      # larger photos are sent as documents (up to 50 MB)
-UPLOAD_TIMEOUTS = dict(read_timeout=180, write_timeout=180, connect_timeout=30, pool_timeout=30)
 
 os.makedirs(DOWNLOADS_DIR, exist_ok=True)
+COOKIES_FILE = resolve_cookies_file(DOWNLOADS_DIR)
 
-# ── Instagram cookies ───────────────────────────────────────────────────────
-# Render Secret Files are mounted read-only at /etc/secrets/<name>. yt-dlp
-# rewrites its cookie jar, so we copy the secret to a writable path first.
-SECRET_COOKIES = os.getenv("COOKIES_SECRET_PATH", "/etc/secrets/instagram_cookies.txt")
-
-def _prepare_cookies() -> None:
-    source = None
-    if os.path.isfile(SECRET_COOKIES):
-        shutil.copyfile(SECRET_COOKIES, COOKIES_FILE)
-        source = "Render secret file"
-    elif os.getenv("COOKIES_TXT"):
-        with open(COOKIES_FILE, "w", encoding="utf-8") as f:
-            f.write(os.environ["COOKIES_TXT"])
-        source = "COOKIES_TXT env var"
-
-    if not source:
-        logger.warning("No Instagram cookies found - login-only posts will fail.")
-        return
-
-    try:
-        os.chmod(COOKIES_FILE, 0o600)
-    except OSError:
-        pass
-    with open(COOKIES_FILE, encoding="utf-8", errors="ignore") as f:
-        content = f.read()
-    # Only booleans are logged - never the cookie contents.
-    logger.info("Cookies loaded from %s | netscape_header=%s | has_sessionid=%s",
-                source, content.lstrip().startswith("# Netscape HTTP Cookie File"),
-                "sessionid" in content)
-
-_prepare_cookies()
-
-download_handler = DownloadHandler(downloads_dir=DOWNLOADS_DIR,
-                                   cookies_file=COOKIES_FILE,
-                                   max_daily_mb=MAX_DAILY_MB)
+download_handler = DownloadHandler(
+    downloads_dir=DOWNLOADS_DIR,
+    cookies_file=COOKIES_FILE,
+    max_daily_mb=MAX_DAILY_MB,
+)
+download_handler.purge_stale_files()
 metadata_handler = MetadataHandler()
 
-# Users with a request currently in progress (one at a time per user)
-BUSY: set = set()
-_semaphore = None
+# Concurrency controls to protect Render memory/CPU
+_download_semaphore = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
+_active_users: set[int] = set()
 
-def get_semaphore() -> asyncio.Semaphore:
-    """Global cap on simultaneous downloads (keeps the Render instance healthy)."""
-    global _semaphore
-    if _semaphore is None:
-        _semaphore = asyncio.Semaphore(MAX_PARALLEL)
-    return _semaphore
 
-# ─── Helpers ────────────────────────────────────────────────────────────────
-def friendly_error(exc: Exception) -> str:
-    """Translate raw yt-dlp / network errors into clear user-facing messages."""
-    m = str(exc).lower()
-    if "cancelled" in m or "canceled" in m:
-        return "Download cancelled."
-    if "empty media response" in m or "login required" in m or "cookies" in m \
-            or "log in" in m or "logged-in" in m or "checkpoint" in m:
-        return ("Instagram requires login for this post, and the bot's Instagram "
-                "session was rejected or has expired. The bot owner needs to refresh the cookies.")
-    if "private" in m:
-        return "This post belongs to a private account that the bot can't access."
-    if "not found" in m or "404" in m or "unavailable" in m or "removed" in m:
-        return "This post is unavailable or has been deleted."
-    if "429" in m or "rate" in m or "too many" in m:
-        return "Instagram is rate-limiting the bot right now. Please try again in a few minutes."
-    if "unsupported url" in m:
-        return "This link type isn't supported."
-    if "no media could be downloaded" in m or "no media entries" in m:
-        return ("No media could be downloaded from this post. It may need login, "
-                "or the post type isn't supported.")
-    if "exceed" in m and "limit" in m:
-        return str(exc)
-    if "timed out" in m or "timeout" in m:
-        return "The connection timed out. Please try again."
-    return "Something went wrong while downloading. Please try again."
-
-async def safe_edit(message, text: str, **kwargs) -> None:
-    """Edit a message, ignoring 'not modified' / flood / deleted-message errors."""
-    try:
-        await message.edit_text(text, **kwargs)
-    except Exception as exc:
-        logger.debug("edit_text ignored: %s", exc)
-
-def _progress_bar(pct: float, width: int = 10) -> str:
-    filled = int(width * pct / 100)
-    return "█" * filled + "░" * (width - filled)
-
-async def _send_one(message, item: dict, caption) -> None:
-    """Send a single item as video / photo / document, closing the file afterwards."""
-    kw = {"caption": caption, "parse_mode": "HTML"} if caption else {}
-    with open(item["filepath"], "rb") as fh:
-        if item["kind"] == "video":
-            await message.reply_video(video=fh, supports_streaming=True, **kw, **UPLOAD_TIMEOUTS)
-        elif item["kind"] == "photo":
-            await message.reply_photo(photo=fh, **kw, **UPLOAD_TIMEOUTS)
-        else:
-            await message.reply_document(document=fh, **kw, **UPLOAD_TIMEOUTS)
-
-async def _send_items(message, items: list, caption: str) -> int:
-    """
-    Send downloaded items using send_photo / send_video / send_media_group.
-    - batches of up to 10 (Telegram's media-group limit), photos+videos mixed
-    - photos over 10 MB go out as documents
-    - if a group is rejected, items are re-sent one by one as documents
-    Returns the number of items that could not be sent.
-    """
-    pending = {"caption": caption}
-    def take_caption():
-        c, pending["caption"] = pending["caption"], None
-        return c
-
-    docs = [dict(r, kind="document") for r in items
-            if r["kind"] == "photo" and r["size_mb"] > MAX_PHOTO_MB]
-    media = [r for r in items if not (r["kind"] == "photo" and r["size_mb"] > MAX_PHOTO_MB)]
-    failed = 0
-
-    for start in range(0, len(media), 10):
-        batch = media[start:start + 10]
-        try:
-            if len(batch) == 1:
-                await _send_one(message, batch[0], take_caption())
-            else:
-                cap = take_caption()
-                with ExitStack() as stack:
-                    group = []
-                    for j, r in enumerate(batch):
-                        fh = stack.enter_context(open(r["filepath"], "rb"))
-                        kw = {"caption": cap, "parse_mode": "HTML"} if (j == 0 and cap) else {}
-                        if r["kind"] == "video":
-                            group.append(InputMediaVideo(fh, supports_streaming=True, **kw))
-                        else:
-                            group.append(InputMediaPhoto(fh, **kw))
-                    await message.reply_media_group(group, **UPLOAD_TIMEOUTS)
-        except Exception:
-            logger.exception("Sending batch failed; falling back to individual documents")
-            for r in batch:
-                try:
-                    await _send_one(message, dict(r, kind="document"), None)
-                except Exception:
-                    failed += 1
-                    logger.exception("Document fallback failed for %s", r["filepath"])
-
-    for r in docs:
-        try:
-            await _send_one(message, r, take_caption())
-        except Exception:
-            failed += 1
-            logger.exception("Sending oversized photo as document failed")
-    return failed
-
-# ── Commands ────────────────────────────────────────────────────────────────
+# ── Commands ──────────────────────────────────────────────────────────────────
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
+    first_name = html.escape(user.first_name or "there")
     await update.message.reply_html(
-        f"👋 Hello <b>{html.escape(user.first_name or 'there')}</b>!\n\n"
+        f"👋 Hello <b>{first_name}</b>!\n\n"
         "📥 <b>Media Downloader Bot</b>\n\n"
         "Send me any Instagram or Twitter/X link and I'll download it for you.\n\n"
-        "🎬 Supports:\n• Instagram Reels, Posts, Photos, Carousels\n• Twitter/X Videos and Photos\n\n"
-        "📋 Commands:\n/start — Welcome\n/help — Usage\n/status — Daily usage\n/cancel — Cancel download\n/about — Bot info\n\n"
+        "🎬 Supports:\n"
+        "• Instagram Reels, Single Photos, Carousels (Photos & Mixed)\n"
+        "• Background music / songs attached to Instagram photo posts\n"
+        "• Twitter/X Videos and Photos\n\n"
+        "📋 Commands:\n"
+        "/start — Welcome\n"
+        "/help — Usage\n"
+        "/status — Daily usage\n"
+        "/cancel — Cancel download\n"
+        "/about — Bot info\n\n"
         "⚡ Powered by yt-dlp"
     )
+
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_html(
         "📖 <b>How to use:</b>\n\n"
         "1️⃣ Copy an Instagram or Twitter/X link\n"
         "2️⃣ Paste it here\n"
-        "3️⃣ Reels/videos → choose quality\nPhotos and carousels → sent automatically\n\n"
-        "🎬 Video qualities:\n• HD up to 720p\n• SD up to 360p\n• 🎵 Audio only\n\n"
-        "🖼 Photo support:\n• Single photos\n• Carousels with photos and/or videos\n\n"
-        f"⚠️ Daily limit: {MAX_DAILY_MB} MB per user\n"
-        f"⚠️ Telegram limit: videos up to {MAX_VIDEO_MB} MB"
+        "3️⃣ Reels/Videos → choose quality\n"
+        "   Photos & Carousels → sent automatically (+ attached song if present)\n\n"
+        "🎬 Video qualities:\n"
+        "• HD up to 720p\n"
+        "• SD up to 360p\n"
+        "• 🎵 Audio only\n\n"
+        "🖼 Photo & Carousel support:\n"
+        "• Single photos\n"
+        "• Multi-photo & mixed photo/video carousels\n"
+        "• 🎵 Background music for Instagram photo posts\n\n"
+        f"⚠️ Daily limit: {MAX_DAILY_MB} MB per user (Telegram max: 50 MB/file)"
     )
 
+
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    uid  = update.effective_user.id
+    uid = update.effective_user.id
     used = download_handler.get_daily_usage(uid)
-    pct  = (used / MAX_DAILY_MB) * 100
-    bar  = _progress_bar(pct)
+    pct = min((used / MAX_DAILY_MB) * 100, 100.0)
+    bar = _progress_bar(pct)
     await update.message.reply_html(
         f"📊 <b>Your Daily Usage</b>\n<code>{bar}</code> {pct:.1f}%\n"
-        f"Used: {used:.2f} MB\nLimit: {MAX_DAILY_MB} MB\nLeft: {max(0, MAX_DAILY_MB - used):.2f} MB"
+        f"Used: {used:.2f} MB\n"
+        f"Limit: {MAX_DAILY_MB} MB\n"
+        f"Left: {max(0.0, MAX_DAILY_MB - used):.2f} MB"
     )
+
 
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     uid = update.effective_user.id
     if download_handler.cancel_download(uid):
-        await update.message.reply_text("❌ Cancelling your download…")
+        await update.message.reply_text("❌ Download cancelled.")
     else:
         await update.message.reply_text("ℹ️ No active download.")
 
+
 async def cmd_about(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    auth_status = "Configured" if COOKIES_FILE else "Not configured"
     await update.message.reply_html(
-        "🤖 <b>Media Downloader Bot</b>\nVersion 3.1.0\nEngine yt-dlp\nFramework python-telegram-bot\n\n"
-        "Supports:\n• Instagram — Reels, Posts, Photos, Carousels\n• Twitter/X — Videos and Photos"
+        "🤖 <b>Media Downloader Bot</b>\n"
+        "Version 3.2.0\n"
+        "Engine: yt-dlp + httpx\n"
+        "Framework: python-telegram-bot v22\n"
+        f"Instagram Auth: {auth_status}\n\n"
+        "Supports:\n"
+        "• Instagram — Reels, Single Photos, Carousels, & Photo-Post Music\n"
+        "• Twitter/X — Videos and Photos"
     )
 
-# ── URL handler ──────────────────────────────────────────────────────────────
+
+# ── URL handler ───────────────────────────────────────────────────────────────
 async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    uid  = update.effective_user.id
-    text = (update.message.text or "").strip()
+    uid = update.effective_user.id
+    raw_text = (update.message.text or "").strip()
 
     if ALLOWED_USERS and uid not in ALLOWED_USERS:
         await update.message.reply_text("🚫 Not authorised.")
         return
 
-    url = metadata_handler.extract_url(text)
+    url = metadata_handler.extract_url(raw_text)
     if not url:
         await update.message.reply_text(
-            "⚠️ Unsupported link. Send an Instagram (Reel/post) or Twitter/X link.")
+            "⚠️ Unsupported link. Please send a valid Instagram or Twitter/X post/Reel URL."
+        )
+        return
+
+    if uid in _active_users:
+        await update.message.reply_text(
+            "⏳ You already have a download in progress. Please wait for it to finish or use /cancel."
+        )
         return
 
     used = download_handler.get_daily_usage(uid)
     if used >= MAX_DAILY_MB:
-        await update.message.reply_text("🚫 Daily limit reached.")
+        await update.message.reply_text("🚫 Daily limit reached. Your quota resets at midnight UTC.")
         return
 
-    if uid in BUSY:
-        await update.message.reply_text("⏳ Still working on your previous request. Please wait.")
-        return
-
-    BUSY.add(uid)
+    status_msg = await update.message.reply_text("🔍 Fetching post info…")
     try:
-        download_handler.purge_stale()
-        status_msg = await update.message.reply_text("🔍 Fetching info…")
-        try:
-            async with get_semaphore():
-                meta = await metadata_handler.fetch_metadata(url, COOKIES_FILE)
-        except Exception as exc:
-            logger.exception("Metadata fetch failed for user %s", uid)
-            await safe_edit(status_msg, f"❌ {friendly_error(exc)}")
-            return
+        meta = await metadata_handler.fetch_metadata(url, COOKIES_FILE)
+    except Exception as exc:
+        logger.warning("Metadata fetch failed for user %d: %s", uid, exc)
+        await _safe_edit(status_msg, classify_error(exc))
+        return
 
-        if meta.get("is_photo") or meta.get("is_carousel"):
-            await _handle_photo(update, context, status_msg, url, meta, uid)
-            return
+    media_type = meta.get("media_type", "video")
+    if media_type in ("photo", "carousel") or meta.get("is_photo"):
+        await _handle_photo_or_carousel(update, context, status_msg, url, meta, uid)
+        return
 
-        context.user_data["pending_url"]  = url
-        context.user_data["pending_meta"] = meta
-        keyboard = download_handler.build_quality_keyboard(meta, uid)
-        await safe_edit(
-            status_msg,
-            metadata_handler.format_meta_message(meta, used, MAX_DAILY_MB),
-            parse_mode="HTML",
-            reply_markup=keyboard,
-        )
-    finally:
-        BUSY.discard(uid)
+    context.user_data["pending_url"] = url
+    context.user_data["pending_meta"] = meta
+    keyboard = download_handler.build_quality_keyboard(meta, uid)
+    await _safe_edit(
+        status_msg,
+        metadata_handler.format_meta_message(meta, used, MAX_DAILY_MB),
+        parse_mode="HTML",
+        reply_markup=keyboard,
+    )
 
-async def _handle_photo(update, context, status_msg, url, meta, uid):
-    """Photos, photo carousels, video carousels and mixed carousels."""
+
+async def _handle_photo_or_carousel(update, context, status_msg, url: str, meta: dict, uid: int) -> None:
+    """Download and send a single photo, carousel, and any attached background song."""
     used = download_handler.get_daily_usage(uid)
-    await safe_edit(
+    await _safe_edit(
         status_msg,
         metadata_handler.format_photo_message(meta, used, MAX_DAILY_MB),
         parse_mode="HTML",
     )
 
-    results: list = []
+    _active_users.add(uid)
+    results: list[dict] = []
+    music_result: dict | None = None
     try:
-        async with get_semaphore():
-            results = await download_handler.download_carousel(url, uid, COOKIES_FILE)
+        async with _download_semaphore:
+            results = await download_handler.download_media_items(
+                url=url,
+                user_id=uid,
+                cookies_file=COOKIES_FILE,
+                media_items=meta.get("media_items") or None,
+            )
 
-        sendable, skipped = [], 0
-        for r in results:
-            if r["kind"] == "video" and r["size_mb"] > MAX_VIDEO_MB:
-                skipped += 1
-            elif r["kind"] == "photo" and r["size_mb"] > MAX_VIDEO_MB:
-                skipped += 1
+            music_meta = meta.get("music")
+            if music_meta and music_meta.get("url"):
+                try:
+                    music_result = await download_handler.download_audio_url(
+                        audio_url=music_meta["url"],
+                        user_id=uid,
+                        cookies_file=COOKIES_FILE,
+                        ext=music_meta.get("ext", "m4a"),
+                    )
+                except Exception as exc:
+                    logger.warning("Could not download attached photo-post song: %s", exc)
+                    music_result = None
+
+        await _safe_edit(status_msg, f"📤 Uploading {len(results)} item(s) to Telegram…")
+
+        safe_title = html.escape(meta.get("title") or "Media")
+        safe_uploader = html.escape(meta.get("uploader") or "unknown")
+        safe_url = html.escape(url, quote=True)
+        caption = f"🖼 <b>{safe_title}</b>\n👤 @{safe_uploader}\n🔗 <a href='{safe_url}'>Original</a>"
+
+        skipped_large = []
+        sendable = []
+        for item in results:
+            if item["size_mb"] > TELEGRAM_MAX_FILE_MB:
+                skipped_large.append(item)
             else:
-                sendable.append(r)
+                sendable.append(item)
+
         if not sendable:
-            raise ValueError("All items exceed Telegram's upload size limit.")
-
-        await safe_edit(status_msg, f"📤 Uploading {len(sendable)} item(s)…")
-        caption = (
-            f"🖼 <b>{html.escape(meta.get('title', 'Post'))}</b>\n"
-            f"👤 @{html.escape(str(meta.get('uploader', 'unknown')))}\n"
-            f"🔗 <a href=\"{html.escape(url, quote=True)}\">Original</a>"
-        )
-        failed = await _send_items(update.message, sendable, caption)
-
-        notes = []
-        if skipped:
-            notes.append(f"{skipped} item(s) skipped (over Telegram's {MAX_VIDEO_MB} MB limit)")
-        if failed:
-            notes.append(f"{failed} item(s) failed to upload")
-        if notes:
-            await update.message.reply_text("ℹ️ " + "; ".join(notes) + ".")
-        try:
-            await status_msg.delete()
-        except Exception:
-            pass
-    except Exception as exc:
-        logger.exception("Photo/carousel flow failed for user %s", uid)
-        await safe_edit(status_msg, f"❌ {friendly_error(exc)}")
-    finally:
-        download_handler.cleanup_list(results)
-
-# ── Quality-button callback (single video / Reel flow) ───────────────────────
-async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    query = update.callback_query
-    await query.answer()
-    uid  = query.from_user.id
-    data = query.data or ""
-    if not data.startswith("dl:"):
-        return
-    if ALLOWED_USERS and uid not in ALLOWED_USERS:
-        return
-
-    quality = data[3:]
-    msg = query.message
-
-    if quality == "cancel":
-        download_handler.cancel_download(uid)
-        context.user_data.pop("pending_url", None)
-        context.user_data.pop("pending_meta", None)
-        await safe_edit(msg, "❌ Cancelled.")
-        return
-
-    url  = context.user_data.get("pending_url")
-    meta = context.user_data.get("pending_meta") or {}
-    if not url:
-        await safe_edit(msg, "⚠️ Session expired. Please send the link again.")
-        return
-
-    if uid in BUSY:
-        await msg.reply_text("⏳ Still working on your previous request. Please wait.")
-        return
-
-    BUSY.add(uid)
-    result = None
-    try:
-        await safe_edit(msg, f"⏳ Downloading {quality.upper()}…")
-
-        last = {"t": 0.0}
-        def _on_progress(p: float) -> None:
-            now = time.monotonic()
-            if now - last["t"] < 2.5 and p < 100:
-                return
-            last["t"] = now
-            asyncio.create_task(safe_edit(msg, f"📥 {p:.0f}% done"))
-
-        async with get_semaphore():
-            result = await download_handler.download(url, quality, uid, COOKIES_FILE, _on_progress)
-
-        if result["size_mb"] > MAX_VIDEO_MB:
-            hint = "Try SD quality or audio only." if quality == "hd" else \
-                   "Try a lower quality." if quality == "sd" else ""
-            await safe_edit(
-                msg,
-                f"⚠️ The file is {result['size_mb']:.0f} MB, over Telegram's {MAX_VIDEO_MB} MB "
-                f"limit for bots. {hint}",
+            await _safe_edit(
+                status_msg,
+                "⚠️ All media items in this post exceed Telegram's 50 MB upload limit.",
             )
             return
 
-        await safe_edit(msg, "📤 Uploading…")
-        title    = html.escape(meta.get("title", "Video"))
-        uploader = html.escape(str(meta.get("uploader", "unknown")))
-        caption = (f"📹 <b>{title}</b>\n👤 @{uploader}\n"
-                   f"📦 {result['size_mb']:.2f} MB | {quality.upper()}")
+        await _send_media_items(update.message, sendable, caption)
+
+        # Send attached background song if available and within Telegram's size limit
+        if music_result and music_result["size_mb"] <= TELEGRAM_MAX_FILE_MB:
+            music_meta = meta.get("music") or {}
+            song_title = music_meta.get("title") or "Instagram Audio"
+            song_artist = music_meta.get("artist") or "Unknown Artist"
+            audio_caption = (
+                f"🎵 <b>{html.escape(song_title)}</b> — {html.escape(song_artist)}\n"
+                f"📦 {music_result['size_mb']:.2f} MB"
+            )
+            with open(music_result["filepath"], "rb") as fh:
+                await update.message.reply_audio(
+                    audio=fh,
+                    title=song_title,
+                    performer=song_artist,
+                    duration=music_meta.get("duration"),
+                    caption=audio_caption,
+                    parse_mode="HTML",
+                )
+
+        if skipped_large:
+            await update.message.reply_text(
+                f"ℹ️ {len(skipped_large)} item(s) were skipped because they exceeded Telegram's 50 MB limit."
+            )
+
+        await _safe_delete(status_msg)
+
+    except Exception as exc:
+        logger.error("Photo/carousel flow failed for user %d: %s", uid, exc)
+        await _safe_edit(status_msg, classify_error(exc))
+    finally:
+        _active_users.discard(uid)
+        download_handler.cleanup_list(results)
+        if music_result:
+            download_handler.cleanup(music_result.get("filepath"))
+
+
+async def _send_media_items(message, items: list[dict], caption: str) -> None:
+    """
+    Send 1 or more photos/videos via Telegram:
+      - 1 item -> reply_photo (or reply_document if >10 MB) / reply_video
+      - 2+ items -> chunked reply_media_group (max 10 items per group; trailing 1 sent solo)
+    Always closes all file handles via ExitStack.
+    """
+    if len(items) == 1:
+        await _send_single_media_item(message, items[0], caption)
+        return
+
+    groupable = [
+        item for item in items
+        if not (item["type"] == "photo" and item["size_mb"] > TELEGRAM_MAX_PHOTO_MB)
+    ]
+    oversized_photos = [
+        item for item in items
+        if item["type"] == "photo" and item["size_mb"] > TELEGRAM_MAX_PHOTO_MB
+    ]
+
+    caption_sent = False
+    for start in range(0, len(groupable), 10):
+        chunk = groupable[start : start + 10]
+        if len(chunk) == 1:
+            await _send_single_media_item(message, chunk[0], caption if not caption_sent else None)
+            caption_sent = True
+            continue
+
+        with ExitStack() as stack:
+            media_group = []
+            for idx, item in enumerate(chunk):
+                fh = stack.enter_context(open(item["filepath"], "rb"))
+                item_caption = caption if (not caption_sent and idx == 0) else None
+                item_parse = "HTML" if item_caption else None
+
+                if item["type"] == "video":
+                    media_group.append(
+                        InputMediaVideo(
+                            media=fh,
+                            caption=item_caption,
+                            parse_mode=item_parse,
+                            supports_streaming=True,
+                        )
+                    )
+                else:
+                    media_group.append(
+                        InputMediaPhoto(
+                            media=fh,
+                            caption=item_caption,
+                            parse_mode=item_parse,
+                        )
+                    )
+            await message.reply_media_group(media_group)
+            caption_sent = True
+
+    for item in oversized_photos:
+        with open(item["filepath"], "rb") as fh:
+            await message.reply_document(
+                document=fh,
+                caption=caption if not caption_sent else None,
+                parse_mode="HTML" if not caption_sent else None,
+            )
+            caption_sent = True
+
+
+async def _send_single_media_item(message, item: dict, caption: str | None) -> None:
+    parse_mode = "HTML" if caption else None
+    with open(item["filepath"], "rb") as fh:
+        if item["type"] == "video":
+            await message.reply_video(
+                video=fh,
+                caption=caption,
+                parse_mode=parse_mode,
+                supports_streaming=True,
+            )
+        elif item["size_mb"] > TELEGRAM_MAX_PHOTO_MB:
+            await message.reply_document(
+                document=fh,
+                caption=caption,
+                parse_mode=parse_mode,
+            )
+        else:
+            await message.reply_photo(
+                photo=fh,
+                caption=caption,
+                parse_mode=parse_mode,
+            )
+
+
+# ── Video quality callback handler ────────────────────────────────────────────
+async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+
+    uid = query.from_user.id
+    data = query.data or ""
+    if not data.startswith("dl:"):
+        return
+
+    quality = data[3:]
+    url = context.user_data.get("pending_url")
+    meta = context.user_data.get("pending_meta") or {}
+
+    if quality == "cancel":
+        download_handler.cancel_download(uid)
+        await _safe_edit(query.message, "❌ Download cancelled.")
+        return
+
+    if not url:
+        await _safe_edit(query.message, "⚠️ Session expired. Please send the link again.")
+        return
+
+    if uid in _active_users:
+        await query.answer("You already have an active download.", show_alert=True)
+        return
+
+    _active_users.add(uid)
+    result = None
+    last_edit_ts = [0.0]
+
+    def _on_progress(pct: float) -> None:
+        now = time.monotonic()
+        if pct < 100.0 and (now - last_edit_ts[0]) < 2.5:
+            return
+        last_edit_ts[0] = now
+        bar = _progress_bar(pct)
+        asyncio.create_task(
+            _safe_edit(
+                query.message,
+                f"📥 Downloading {quality.upper()}…\n<code>{bar}</code> {pct:.0f}%",
+                parse_mode="HTML",
+            )
+        )
+
+    try:
+        await _safe_edit(query.message, f"⏳ Starting {quality.upper()} download…")
+        async with _download_semaphore:
+            result = await download_handler.download(
+                url=url,
+                quality=quality,
+                user_id=uid,
+                cookies_file=COOKIES_FILE,
+                progress_callback=_on_progress,
+            )
+
+        size_mb = result["size_mb"]
+        if size_mb > TELEGRAM_MAX_FILE_MB:
+            hint = " Try <b>SD Quality</b> or <b>Audio only</b>." if quality == "hd" else ""
+            await _safe_edit(
+                query.message,
+                f"⚠️ Downloaded file is <b>{size_mb:.1f} MB</b>, which exceeds Telegram's 50 MB limit.{hint}",
+                parse_mode="HTML",
+            )
+            return
+
+        await _safe_edit(query.message, f"📤 Uploading ({size_mb:.1f} MB)…")
+
+        safe_title = html.escape(meta.get("title") or "Video")
+        safe_uploader = html.escape(meta.get("uploader") or "unknown")
+        caption = (
+            f"📹 <b>{safe_title}</b>\n"
+            f"👤 @{safe_uploader}\n"
+            f"📦 {size_mb:.2f} MB | {quality.upper()}"
+        )
+
         with open(result["filepath"], "rb") as fh:
             if quality == "audio":
-                await msg.reply_audio(audio=fh, caption=caption, parse_mode="HTML",
-                                      **UPLOAD_TIMEOUTS)
+                await query.message.reply_audio(
+                    audio=fh,
+                    caption=caption,
+                    parse_mode="HTML",
+                )
             else:
-                await msg.reply_video(video=fh, caption=caption, parse_mode="HTML",
-                                      supports_streaming=True, **UPLOAD_TIMEOUTS)
-        try:
-            await msg.delete()
-        except Exception:
-            pass
+                await query.message.reply_video(
+                    video=fh,
+                    caption=caption,
+                    parse_mode="HTML",
+                    supports_streaming=True,
+                )
+
+        await _safe_delete(query.message)
+
     except Exception as exc:
-        logger.exception("Video download flow failed for user %s", uid)
-        await safe_edit(msg, f"❌ {friendly_error(exc)}")
+        logger.error("Video download failed for user %d: %s", uid, exc)
+        await _safe_edit(query.message, classify_error(exc))
     finally:
-        BUSY.discard(uid)
+        _active_users.discard(uid)
         if result:
             download_handler.cleanup(result.get("filepath"))
 
-# ── Error Handler ───────────────────────────────────────────────────────────
-async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    logger.error("Exception while handling an update:", exc_info=context.error)
 
-# ── Bot startup ────────────────────────────────────────────────────────────
+# ── Safe Telegram UI helpers ──────────────────────────────────────────────────
+async def _safe_edit(message, text: str, **kwargs) -> None:
+    try:
+        await message.edit_text(text, **kwargs)
+    except BadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            logger.debug("edit_text BadRequest: %s", exc)
+    except RetryAfter as exc:
+        logger.warning("Telegram flood control during edit_text; retry after %ss", exc.retry_after)
+    except Exception as exc:
+        logger.debug("edit_text failed: %s", exc)
+
+
+async def _safe_delete(message) -> None:
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+
+# ── Error Handler ─────────────────────────────────────────────────────────────
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    logger.error("Unhandled exception while processing update:", exc_info=context.error)
+
+
+# ── Helper ────────────────────────────────────────────────────────────────────
+def _progress_bar(pct: float, width: int = 10) -> str:
+    pct = max(0.0, min(100.0, pct))
+    filled = int(width * pct / 100)
+    return "█" * filled + "░" * (width - filled)
+
+
+# ── Bot startup ───────────────────────────────────────────────────────────────
 async def post_init(application: Application) -> None:
     await application.bot.set_my_commands([
-        BotCommand("start",  "Welcome message"),
-        BotCommand("help",   "Usage guide"),
+        BotCommand("start", "Welcome message"),
+        BotCommand("help", "Usage guide"),
         BotCommand("status", "Daily usage stats"),
         BotCommand("cancel", "Cancel current download"),
-        BotCommand("about",  "Bot info"),
+        BotCommand("about", "Bot info"),
     ])
     logger.info("Bot commands registered successfully.")
 
+
 def main() -> None:
-    # 1. Background HTTP server for Render health checks
     threading.Thread(target=start_health_server, daemon=True).start()
 
-    # 2. Telegram application.
-    #    concurrent_updates lets /cancel and other users' messages be handled
-    #    while a download is running (otherwise updates queue up one by one).
     app = (
         Application.builder()
         .token(BOT_TOKEN)
-        .concurrent_updates(True)
         .post_init(post_init)
         .build()
     )
 
-    app.add_handler(CommandHandler("start",  cmd_start))
-    app.add_handler(CommandHandler("help",   cmd_help))
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
-    app.add_handler(CommandHandler("about",  cmd_about))
+    app.add_handler(CommandHandler("about", cmd_about))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_url))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_error_handler(error_handler)
 
-    logger.info("Bot polling is active…")
+    logger.info("Bot polling is active… (max concurrent downloads: %d)", MAX_CONCURRENT_DOWNLOADS)
     app.run_polling(
         allowed_updates=Update.ALL_TYPES,
         drop_pending_updates=True,
     )
+
 
 if __name__ == "__main__":
     main()
