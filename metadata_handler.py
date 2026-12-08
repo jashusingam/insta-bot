@@ -1,6 +1,6 @@
 """
 metadata_handler.py — Fetch and format video/photo/carousel metadata (Instagram + Twitter/X)
-Includes Instagram photo-post background music extraction.
+Includes Instagram photo/carousel fallback (JSON, embed, HTML) and photo-post music extraction.
 """
 
 import asyncio
@@ -187,7 +187,6 @@ class MetadataHandler:
         try:
             info = await loop.run_in_executor(None, _extract)
             meta = self._normalise(info)
-            # Best-effort check for attached background song on Instagram photo/carousel posts
             if (
                 self.is_instagram_url(url)
                 and meta.get("media_type") in ("photo", "carousel")
@@ -197,12 +196,16 @@ class MetadataHandler:
             return meta
         except Exception as exc:
             err_lower = str(exc).lower()
-            # yt-dlp raises "There is no video in this post" on pure Instagram photo posts/carousels
+            # yt-dlp raises "There is no video in this post" / "No video formats found"
+            # on pure Instagram photo posts and photo-only carousels.
             if self.is_instagram_url(url) and any(
                 phrase in err_lower
-                for phrase in ("there is no video in this post", "no video formats found")
+                for phrase in ("no video", "no formats", "requested format is not available")
             ):
-                logger.info("yt-dlp reported no video for Instagram post; attempting photo/carousel fallback.")
+                logger.info(
+                    "yt-dlp could not extract video (%s); switching to Instagram photo/carousel fallback.",
+                    type(exc).__name__,
+                )
                 return await self._fetch_instagram_photo_fallback(url, cookies_file)
             raise
 
@@ -224,6 +227,7 @@ class MetadataHandler:
         headers = {
             **COMMON_HEADERS,
             "X-IG-App-ID": IG_WEB_APP_ID,
+            "X-Requested-With": "XMLHttpRequest",
             "Referer": "https://www.instagram.com/",
         }
         if csrf_token:
@@ -250,16 +254,19 @@ class MetadataHandler:
         self, url: str, cookies_file: Optional[str] = None
     ) -> dict:
         """
-        Authenticated httpx fallback for Instagram photo posts, carousels, and attached songs
-        when yt-dlp refuses a post with "There is no video in this post".
+        Authenticated httpx fallback for Instagram photo posts, carousels, and attached songs.
+        Tries in order:
+          1. Instagram JSON endpoint (?__a=1&__d=dis)
+          2. Instagram embed endpoint (/p/<shortcode>/embed/captioned/)
+          3. Full post HTML page (embedded JSON + order-independent og:image)
         """
-        shortcode = self._extract_instagram_shortcode(url)
         cookies = load_netscape_cookies(cookies_file)
         csrf_token = cookies.get("csrftoken") or ""
 
         headers = {
             **COMMON_HEADERS,
             "X-IG-App-ID": IG_WEB_APP_ID,
+            "X-Requested-With": "XMLHttpRequest",
             "Referer": "https://www.instagram.com/",
         }
         if csrf_token:
@@ -271,34 +278,76 @@ class MetadataHandler:
             follow_redirects=True,
             timeout=20.0,
         ) as client:
-            # 1. Try Instagram JSON endpoint (?__a=1&__d=dis) when shortcode is known
+            shortcode = self._extract_instagram_shortcode(url)
+
+            # Resolve /share/ links to get the real shortcode
+            if not shortcode and "/share/" in url:
+                try:
+                    head_resp = await client.get(url)
+                    shortcode = self._extract_instagram_shortcode(str(head_resp.url))
+                    if shortcode:
+                        url = str(head_resp.url)
+                except Exception as exc:
+                    logger.info("Could not resolve Instagram share URL: %s", type(exc).__name__)
+
+            # 1. Try Instagram JSON endpoint (?__a=1&__d=dis)
             if shortcode:
                 api_url = f"https://www.instagram.com/p/{shortcode}/?__a=1&__d=dis"
                 try:
                     resp = await client.get(api_url)
-                    if resp.status_code == 200 and "application/json" in resp.headers.get("content-type", ""):
-                        payload = resp.json()
-                        parsed = self._parse_instagram_json_payload(payload, url)
+                    ctype = resp.headers.get("content-type", "")
+                    if resp.status_code == 200 and "application/json" in ctype:
+                        parsed = self._parse_instagram_json_payload(resp.json(), url)
                         if parsed and parsed.get("media_items"):
+                            logger.info("Extracted %d item(s) via Instagram JSON endpoint.", parsed["total_items"])
                             return parsed
+                    else:
+                        logger.info(
+                            "Instagram JSON endpoint returned status=%d content-type=%s",
+                            resp.status_code,
+                            ctype.split(";")[0],
+                        )
                 except Exception as exc:
-                    logger.debug("Instagram JSON fallback did not succeed: %s", type(exc).__name__)
+                    logger.info("Instagram JSON endpoint failed: %s", type(exc).__name__)
 
-            # 2. Fall back to fetching the post HTML page and parsing embedded JSON / og:image
-            resp = await client.get(url)
+            # 2. Try Instagram embed endpoint (/p/<shortcode>/embed/captioned/)
+            if shortcode:
+                embed_url = f"https://www.instagram.com/p/{shortcode}/embed/captioned/"
+                try:
+                    embed_resp = await client.get(embed_url, headers=COMMON_HEADERS)
+                    if embed_resp.status_code == 200:
+                        parsed_embed = self._parse_instagram_embed_html(embed_resp.text, url)
+                        if parsed_embed and parsed_embed.get("media_items"):
+                            logger.info("Extracted %d item(s) via Instagram embed endpoint.", parsed_embed["total_items"])
+                            return parsed_embed
+                    else:
+                        logger.info("Instagram embed endpoint returned status=%d", embed_resp.status_code)
+                except Exception as exc:
+                    logger.info("Instagram embed endpoint failed: %s", type(exc).__name__)
+
+            # 3. Fall back to fetching the full post HTML page
+            page_headers = {**COMMON_HEADERS, "Referer": "https://www.instagram.com/"}
+            resp = await client.get(url, headers=page_headers)
             if resp.status_code == 429:
                 raise RuntimeError("Instagram rate limit (429)")
             if resp.status_code in (401, 403):
                 raise RuntimeError("Instagram login required")
             resp.raise_for_status()
 
-            page_text = resp.text
             if "accounts/login" in str(resp.url).lower():
                 raise RuntimeError("Instagram login required — cookies may be missing or expired.")
 
-            parsed_html = self._parse_instagram_html(page_text, url)
+            parsed_html = self._parse_instagram_html(resp.text, url)
             if parsed_html and parsed_html.get("media_items"):
+                logger.info("Extracted %d item(s) via Instagram post HTML.", parsed_html["total_items"])
                 return parsed_html
+
+            logger.warning(
+                "Instagram fallback exhausted for shortcode=%s (final_url=%s, html_len=%d).",
+                shortcode,
+                str(resp.url).split("?")[0],
+                len(resp.text),
+            )
 
         raise ValueError("No media items could be extracted from this Instagram post.")
 
@@ -321,7 +370,6 @@ class MetadataHandler:
             if not isinstance(container, dict):
                 continue
 
-            # Licensed / library music track
             music_info = container.get("music_info") or {}
             asset = music_info.get("music_asset_info") or {}
             audio_url = asset.get("progressive_download_url") or asset.get("fast_start_progressive_download_url")
@@ -340,7 +388,6 @@ class MetadataHandler:
                     "ext": "m4a",
                 }
 
-            # Original audio attached to a post
             orig = container.get("original_sound_info") or {}
             orig_url = orig.get("progressive_download_url")
             if orig_url:
@@ -364,7 +411,6 @@ class MetadataHandler:
         like_count = None
         music = None
 
-        # Format A: items[] (modern IG web API)
         items = payload.get("items")
         if isinstance(items, list) and items:
             item = items[0]
@@ -387,7 +433,6 @@ class MetadataHandler:
                 if extracted:
                     media_items.append(extracted)
 
-        # Format B: graphql.shortcode_media
         if not media_items:
             sm = (payload.get("graphql") or {}).get("shortcode_media") or payload.get("shortcode_media")
             if isinstance(sm, dict):
@@ -416,6 +461,63 @@ class MetadataHandler:
 
         return self._build_fallback_meta(media_items, title, uploader, like_count, url, music=music)
 
+    def _parse_instagram_embed_html(self, embed_text: str, url: str) -> Optional[dict]:
+        """
+        Parse Instagram's /embed/captioned/ HTML page, which embeds structured JSON
+        (gql_data / shortcode_media) or EmbeddedMediaImage tags for public posts.
+        """
+        # 1. Look for embedded JSON inside window.__additionalDataLoaded or contextJSON
+        for pattern in (
+            r'window\.__additionalDataLoaded\([^,]+,\s*(\{.*?\})\s*\);',
+            r'"gql_data"\s*:\s*(\{"shortcode_media"\s*:.*?\})\s*,\s*"',
+        ):
+            m = re.search(pattern, embed_text, re.DOTALL)
+            if m:
+                try:
+                    data = json.loads(m.group(1))
+                    parsed = self._parse_instagram_json_payload(data, url)
+                    if parsed and parsed.get("media_items"):
+                        return parsed
+                except Exception:
+                    pass
+
+        # 2. Unescape JS-escaped JSON string (`\"shortcode_media\"`) used in newer embeds
+        if r'\"shortcode_media\"' in embed_text:
+            ctx_match = re.search(r'"contextJSON"\s*:\s*"((?:\\.|[^"\\])+)"', embed_text)
+            if ctx_match:
+                try:
+                    decoded_str = json.loads(f'"{ctx_match.group(1)}"')
+                    ctx_obj = json.loads(decoded_str)
+                    gql = ctx_obj.get("context", {}).get("gql_data") or ctx_obj.get("gql_data") or ctx_obj
+                    parsed = self._parse_instagram_json_payload(gql, url)
+                    if parsed and parsed.get("media_items"):
+                        return parsed
+                except Exception:
+                    pass
+
+        # 3. Direct EmbeddedMediaImage <img> fallback (single photo)
+        img_match = re.search(
+            r'<img[^>]+class="[^"]*EmbeddedMediaImage[^"]*"[^>]+src="([^"]+)"',
+            embed_text,
+        ) or re.search(
+            r'<img[^>]+src="([^"]+)"[^>]+class="[^"]*EmbeddedMediaImage[^"]*"',
+            embed_text,
+        )
+        if img_match:
+            img_url = html.unescape(img_match.group(1))
+            user_match = re.search(r'class="UsernameText"[^>]*>([^<]+)<', embed_text)
+            uploader = html.unescape(user_match.group(1)).strip() if user_match else "unknown"
+            return self._build_fallback_meta(
+                [{"type": "photo", "url": img_url, "ext": "jpg"}],
+                "Instagram Photo",
+                uploader,
+                None,
+                url,
+                music=None,
+            )
+
+        return None
+
     @staticmethod
     def _extract_v1_media_item(node: dict) -> Optional[dict]:
         """Extract best photo or video URL from an Instagram v1 media node."""
@@ -432,17 +534,44 @@ class MetadataHandler:
                 return {"type": "photo", "url": best_img["url"], "ext": "jpg"}
         return None
 
+    @staticmethod
+    def _extract_meta_content(page_text: str, prop_name: str) -> Optional[str]:
+        """Extract content from a <meta> tag regardless of attribute order."""
+        for tag in re.findall(r"<meta\b[^>]+>", page_text, flags=re.IGNORECASE):
+            if re.search(rf'(?:property|name)=["\']{re.escape(prop_name)}["\']', tag, flags=re.IGNORECASE):
+                cm = re.search(r'content=["\']([^"\']+)["\']', tag, flags=re.IGNORECASE)
+                if cm:
+                    return html.unescape(cm.group(1))
+        return None
+
     def _parse_instagram_html(self, page_text: str, url: str) -> Optional[dict]:
-        """Parse og:image / og:title or embedded JSON from Instagram HTML as last-resort fallback."""
+        """Parse embedded JSON or og:image/twitter:image meta tags from Instagram post HTML."""
+        # 1. Check for embedded v1 web_info JSON inside <script type="application/json">
+        for script_body in re.findall(
+            r'<script[^>]+type="application/json"[^>]*>(.*?)</script>',
+            page_text,
+            flags=re.DOTALL,
+        ):
+            if "xdt_api__v1__media__shortcode__web_info" not in script_body and "shortcode_media" not in script_body:
+                continue
+            try:
+                blob = json.loads(script_body)
+                found = self._find_media_dict_in_blob(blob)
+                if found:
+                    parsed = self._parse_instagram_json_payload(found, url)
+                    if parsed and parsed.get("media_items"):
+                        return parsed
+            except Exception:
+                pass
+
         media_items = []
         title = "Instagram Photo"
         uploader = "unknown"
 
-        title_match = re.search(r'<meta\s+property="og:title"\s+content="([^"]+)"', page_text)
-        if title_match:
-            raw_title = html.unescape(title_match.group(1))
-            title = raw_title
-            user_match = re.search(r"(@?[\w.]+)\s+on Instagram", raw_title)
+        og_title = self._extract_meta_content(page_text, "og:title")
+        if og_title:
+            title = og_title
+            user_match = re.search(r"(@?[\w.]+)\s+on Instagram", og_title)
             if user_match:
                 uploader = user_match.group(1).lstrip("@")
 
@@ -460,15 +589,38 @@ class MetadataHandler:
                 pass
 
         if not media_items:
-            img_match = re.search(r'<meta\s+property="og:image"\s+content="([^"]+)"', page_text)
-            if img_match:
-                img_url = html.unescape(img_match.group(1))
+            img_url = (
+                self._extract_meta_content(page_text, "og:image")
+                or self._extract_meta_content(page_text, "twitter:image")
+            )
+            if img_url:
                 media_items.append({"type": "photo", "url": img_url, "ext": "jpg"})
 
         if not media_items:
             return None
 
         return self._build_fallback_meta(media_items, title, uploader, None, url, music=None)
+
+    @classmethod
+    def _find_media_dict_in_blob(cls, obj) -> Optional[dict]:
+        """Recursively locate an Instagram items[] or shortcode_media dict inside a JSON blob."""
+        if isinstance(obj, dict):
+            if "xdt_api__v1__media__shortcode__web_info" in obj:
+                sub = obj["xdt_api__v1__media__shortcode__web_info"]
+                if isinstance(sub, dict) and sub.get("items"):
+                    return sub
+            if "shortcode_media" in obj and isinstance(obj["shortcode_media"], dict):
+                return obj
+            for val in obj.values():
+                res = cls._find_media_dict_in_blob(val)
+                if res:
+                    return res
+        elif isinstance(obj, list):
+            for el in obj:
+                res = cls._find_media_dict_in_blob(el)
+                if res:
+                    return res
+        return None
 
     def _build_fallback_meta(
         self,
