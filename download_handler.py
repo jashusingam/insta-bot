@@ -1,22 +1,16 @@
 """
 download_handler.py — Download engine for Instagram and Twitter/X
-Handles videos, single photos, carousels (photos + videos), daily quota,
-progress, cancellation and cleanup.
-
-Key design for photos / carousels:
-  yt-dlp is used ONLY to extract direct media URLs (skip_download=True).
-  httpx then downloads the bytes directly. This avoids yt-dlp's video
-  format-selection logic ("No video formats found" on photo posts) and
-  lets every carousel item be handled individually (photo or video).
+Handles Reels/videos, single photos, multi-photo carousels, mixed photo+video carousels,
+attached photo-post background music, Render Secret File / env cookie resolution,
+daily quota, progress, and guaranteed cleanup.
 """
 
-import os
-import re
-import json
-import time
-import shutil
 import asyncio
+import json
 import logging
+import os
+import shutil
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
@@ -25,12 +19,19 @@ import httpx
 import yt_dlp
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
-from metadata_handler import IMAGE_EXTS, VIDEO_EXTS, is_video_entry
+from metadata_handler import COMMON_HEADERS, IMAGE_EXTS, MetadataHandler, load_netscape_cookies
 
 logger = logging.getLogger(__name__)
 
-# Files created by this module are named "<user_id>_<timestamp>..."
-_TEMP_NAME_RE = re.compile(r"^\d+_\d+")
+# Telegram Bot API upload limits (with small safety margin)
+TELEGRAM_MAX_FILE_MB = 49.5
+TELEGRAM_MAX_PHOTO_MB = 9.8
+
+# Render Secret File mount paths (checked in order)
+RENDER_SECRET_COOKIE_PATHS = (
+    "/etc/secrets/COOKIES_TXT",
+    "/etc/secrets/instagram_cookies.txt",
+)
 
 QUALITY_PROFILES = {
     "hd": {
@@ -56,24 +57,100 @@ QUALITY_PROFILES = {
     },
 }
 
-_COMMON_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/124.0.0.0 Safari/537.36"
-    ),
-    "Accept": "*/*",
-    "Accept-Language": "en-US,en;q=0.9",
-}
+
+def _normalise_cookie_text(raw: str) -> str:
+    """Normalise line endings (and single-line escaped \\n) in Netscape cookie text."""
+    text = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if "\n" not in text and "\\n" in text:
+        text = text.replace("\\n", "\n")
+    return text + "\n"
 
 
-# ── Media-URL helpers ─────────────────────────────────────────────────────────
-
-def _best_image_url(entry: dict) -> tuple:
+def _log_cookie_sanity(runtime_path: Path, source_label: str) -> None:
     """
-    Extract the best direct image URL and extension from a yt-dlp info entry.
-    Returns (url | None, ext).
-    Priority: image-typed format → top-level url → thumbnail.
+    Verify the cookie file parses and check whether an Instagram sessionid exists.
+    Never logs cookie values or secrets.
+    """
+    jar = load_netscape_cookies(str(runtime_path))
+    has_session = bool(jar.get("sessionid"))
+    if has_session:
+        logger.info(
+            "Loaded Instagram cookies from %s into private runtime file (sessionid present).",
+            source_label,
+        )
+    else:
+        logger.warning(
+            "Loaded cookies from %s, but no Instagram 'sessionid' cookie was detected. "
+            "Export cookies in Netscape format while logged into Instagram, or login-gated posts will fail.",
+            source_label,
+        )
+
+
+def resolve_cookies_file(downloads_dir: str = "downloads") -> Optional[str]:
+    """
+    Securely locate Instagram cookies and copy them into a writable private runtime file.
+
+    Priority:
+      1. INSTAGRAM_COOKIES_FILE environment variable (custom path)
+      2. /etc/secrets/COOKIES_TXT (Render Secret File named COOKIES_TXT)
+      3. /etc/secrets/instagram_cookies.txt (Render Secret File named instagram_cookies.txt)
+      4. COOKIES_TXT environment variable (raw Netscape cookie content)
+      5. <downloads_dir>/cookies.txt (local development fallback)
+    """
+    downloads_path = Path(downloads_dir)
+    downloads_path.mkdir(parents=True, exist_ok=True)
+    runtime_path = downloads_path / ".runtime_cookies.txt"
+
+    candidate_paths: list[tuple[str, str]] = []
+    custom_path = os.getenv("INSTAGRAM_COOKIES_FILE")
+    if custom_path:
+        candidate_paths.append(("INSTAGRAM_COOKIES_FILE", custom_path))
+    for secret_path in RENDER_SECRET_COOKIE_PATHS:
+        candidate_paths.append((f"Render Secret File ({os.path.basename(secret_path)})", secret_path))
+
+    for source_label, src in candidate_paths:
+        if os.path.isfile(src) and os.path.getsize(src) > 0:
+            try:
+                raw = Path(src).read_text(encoding="utf-8", errors="ignore")
+                runtime_path.write_text(_normalise_cookie_text(raw), encoding="utf-8")
+                os.chmod(runtime_path, 0o600)
+                _log_cookie_sanity(runtime_path, source_label)
+                return str(runtime_path)
+            except Exception as exc:
+                logger.error("Failed to load cookies from %s: %s", source_label, exc)
+
+    cookies_env = os.getenv("COOKIES_TXT")
+    if cookies_env and cookies_env.strip():
+        try:
+            runtime_path.write_text(_normalise_cookie_text(cookies_env), encoding="utf-8")
+            os.chmod(runtime_path, 0o600)
+            _log_cookie_sanity(runtime_path, "COOKIES_TXT environment variable")
+            return str(runtime_path)
+        except Exception as exc:
+            logger.error("Failed to write cookies from COOKIES_TXT: %s", exc)
+
+    local_fallback = downloads_path / "cookies.txt"
+    if local_fallback.is_file() and local_fallback.stat().st_size > 0:
+        try:
+            shutil.copyfile(local_fallback, runtime_path)
+            os.chmod(runtime_path, 0o600)
+            _log_cookie_sanity(runtime_path, "local downloads/cookies.txt")
+            return str(runtime_path)
+        except Exception as exc:
+            logger.error("Failed to copy local cookies.txt: %s", exc)
+
+    logger.warning(
+        "No Instagram cookies found (checked INSTAGRAM_COOKIES_FILE, %s, COOKIES_TXT env, local cookies.txt). "
+        "Login-required Instagram posts may fail.",
+        ", ".join(RENDER_SECRET_COOKIE_PATHS),
+    )
+    return None
+
+
+def _best_image_url(entry: dict) -> tuple[Optional[str], str]:
+    """
+    Extract the best direct image URL and file extension from a yt-dlp info entry.
+    Priority: image-typed format -> top-level url -> thumbnail.
     """
     formats = entry.get("formats") or []
     image_fmts = [
@@ -106,51 +183,10 @@ def _best_image_url(entry: dict) -> tuple:
         thumb_ext = thumbnail.split("?")[0].rsplit(".", 1)[-1].lower()
         if thumb_ext not in IMAGE_EXTS:
             thumb_ext = "jpg"
-        logger.info("Using thumbnail as image source (best available for this entry)")
+        logger.info("Using thumbnail as image source (best available for this entry).")
         return thumbnail, thumb_ext
 
     return None, "jpg"
-
-
-def _pick_media(entry: dict) -> tuple:
-    """
-    Decide what a carousel entry is and where to fetch it.
-    Returns (kind, url | None, ext) where kind is 'video' or 'photo'.
-
-    For videos, a progressive (audio+video) HTTP format is preferred, then the
-    highest resolution. If only video-only streams exist the clip may be silent.
-    """
-    if is_video_entry(entry):
-        cands = []
-        for f in entry.get("formats") or []:
-            if not f.get("url"):
-                continue
-            fext = (f.get("ext") or "").lower()
-            vcodec = f.get("vcodec")
-            looks_video = (vcodec not in (None, "none", "")) or fext in VIDEO_EXTS
-            if not looks_video:
-                continue
-            if (f.get("protocol") or "https") not in ("http", "https"):
-                continue
-            cands.append(f)
-        if cands:
-            best = max(
-                cands,
-                key=lambda f: (
-                    f.get("acodec") != "none",
-                    f.get("height") or 0,
-                    f.get("tbr") or 0,
-                ),
-            )
-            bext = (best.get("ext") or "").lower()
-            return "video", best["url"], bext if bext in VIDEO_EXTS else "mp4"
-        top = entry.get("url")
-        if top and (entry.get("ext") or "").lower() in VIDEO_EXTS:
-            return "video", top, entry["ext"].lower()
-        return "video", None, "mp4"
-
-    url, ext = _best_image_url(entry)
-    return "photo", url, ext
 
 
 class DownloadHandler:
@@ -158,7 +194,7 @@ class DownloadHandler:
     def __init__(
         self,
         downloads_dir: str = "downloads",
-        cookies_file: str = "downloads/cookies.txt",
+        cookies_file: Optional[str] = None,
         max_daily_mb: float = 1024.0,
     ):
         self.downloads_dir = Path(downloads_dir)
@@ -167,15 +203,11 @@ class DownloadHandler:
 
         self.downloads_dir.mkdir(parents=True, exist_ok=True)
 
-        self._usage: dict = {}
-        self._active: dict = {}
-        self._cancelled: set = set()
+        self._usage: dict[int, dict] = {}
+        self._active: dict[int, yt_dlp.YoutubeDL] = {}
 
         self._usage_file = self.downloads_dir / ".usage.json"
         self._load_usage()
-
-        self._ffmpeg_dir = self._resolve_ffmpeg()
-        self.purge_stale()
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -184,9 +216,12 @@ class DownloadHandler:
         return self._usage.get(uid, {}).get("used_mb", 0.0)
 
     def cancel_download(self, uid: int) -> bool:
-        """Flag the user's running download for cancellation. True if one was active."""
-        if uid in self._active:
-            self._cancelled.add(uid)
+        ydl = self._active.pop(uid, None)
+        if ydl:
+            try:
+                ydl.stop_download()
+            except Exception:
+                pass
             return True
         return False
 
@@ -198,14 +233,29 @@ class DownloadHandler:
         rows.append([InlineKeyboardButton("❌  Cancel", callback_data="dl:cancel")])
         return InlineKeyboardMarkup(rows)
 
-    # ── Video / audio download (single Reel or video) ─────────────────────────
+    def purge_stale_files(self) -> int:
+        """Delete leftover temporary media files in downloads_dir on startup."""
+        keep = {".usage.json", ".runtime_cookies.txt", "cookies.txt"}
+        removed = 0
+        for item in self.downloads_dir.iterdir():
+            if item.is_file() and item.name not in keep:
+                try:
+                    item.unlink()
+                    removed += 1
+                except Exception as exc:
+                    logger.warning("Could not remove stale file %s: %s", item.name, exc)
+        if removed:
+            logger.info("Purged %d stale temporary file(s) from %s.", removed, self.downloads_dir)
+        return removed
+
+    # ── Single video / Reel download ──────────────────────────────────────────
 
     async def download(
         self,
         url: str,
         quality: str,
         user_id: int,
-        cookies_file: str,
+        cookies_file: Optional[str] = None,
         progress_callback: Optional[Callable[[float], None]] = None,
     ) -> dict:
         if quality == "cancel":
@@ -215,23 +265,21 @@ class DownloadHandler:
         if not profile:
             raise ValueError(f"Unknown quality: {quality}")
 
+        active_cookies = cookies_file or self.cookies_file
         ts = int(time.time())
         out_path = self.downloads_dir / f"{user_id}_{ts}.%(ext)s"
 
         main_loop = asyncio.get_running_loop()
         pct_holder = [0.0]
-        cancelled = self._cancelled
 
         def _progress_hook(d):
-            if user_id in cancelled:
-                raise yt_dlp.utils.DownloadCancelled("Download cancelled by user.")
             if not progress_callback:
                 return
             if d["status"] == "downloading":
                 total = d.get("total_bytes") or d.get("total_bytes_estimate") or 1
                 downloaded = d.get("downloaded_bytes", 0)
                 pct = min(downloaded / total * 100, 99.9)
-                if pct - pct_holder[0] >= 5:
+                if pct - pct_holder[0] >= 10:
                     pct_holder[0] = pct
                     self._safe_progress(main_loop, progress_callback, pct)
             elif d["status"] == "finished":
@@ -243,15 +291,15 @@ class DownloadHandler:
             "merge_output_format": "mp4",
             "quiet": True,
             "no_warnings": True,
+            "noplaylist": True,
             "progress_hooks": [_progress_hook],
             "socket_timeout": 30,
             "retries": 5,
-            "http_headers": _COMMON_HEADERS,
+            "http_headers": COMMON_HEADERS,
         }
-        if self._ffmpeg_dir:
-            ydl_opts["ffmpeg_location"] = self._ffmpeg_dir
-        if cookies_file and os.path.isfile(cookies_file):
-            ydl_opts["cookiefile"] = cookies_file
+
+        if active_cookies and os.path.isfile(active_cookies) and os.path.getsize(active_cookies) > 0:
+            ydl_opts["cookiefile"] = active_cookies
 
         if quality == "audio":
             ydl_opts["postprocessors"] = [{
@@ -259,8 +307,6 @@ class DownloadHandler:
                 "preferredcodec": "mp3",
                 "preferredquality": "192",
             }]
-
-        loop = asyncio.get_running_loop()
 
         def _run():
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -270,126 +316,258 @@ class DownloadHandler:
                 finally:
                     self._active.pop(user_id, None)
 
-        try:
-            await loop.run_in_executor(None, _run)
-            filepath = self._find_file(self.downloads_dir, user_id, ts)
-            if not filepath:
-                raise FileNotFoundError("Downloaded file was not found.")
-        except BaseException:
-            # Remove partial / leftover files on any failure
-            self._cleanup_prefix(user_id, ts)
-            raise
-        finally:
-            self._cancelled.discard(user_id)
+        await main_loop.run_in_executor(None, _run)
+
+        filepath = self._find_file(self.downloads_dir, user_id, ts, profile["ext"])
+        if not filepath:
+            raise FileNotFoundError("Downloaded file was not found.")
 
         size_mb = os.path.getsize(filepath) / (1024 * 1024)
         self._add_usage(user_id, size_mb)
 
         return {
+            "type": "audio" if quality == "audio" else "video",
             "filepath": filepath,
             "size_mb": size_mb,
             "width": profile["width"],
             "height": profile["height"],
         }
 
-    # ── Photo + carousel download (photos AND videos) ─────────────────────────
+    # ── Photo-post background song download ───────────────────────────────────
 
-    async def download_carousel(self, url: str, user_id: int, cookies_file: str) -> list:
-        """
-        Download every item of a post (single photo, photo carousel, video
-        carousel or mixed carousel).
-
-        1. yt-dlp extract_info(skip_download=True) → direct media URLs
-        2. httpx streams each item to disk
-
-        Returns [{"kind": "photo"|"video", "filepath": str, "size_mb": float}, ...]
-        """
+    async def download_audio_url(
+        self,
+        audio_url: str,
+        user_id: int,
+        cookies_file: Optional[str] = None,
+        ext: str = "m4a",
+    ) -> dict:
+        """Download a direct audio/music track attached to an Instagram photo post."""
+        active_cookies = cookies_file or self.cookies_file
+        cookies = load_netscape_cookies(active_cookies)
         ts = int(time.time())
+        filepath = self.downloads_dir / f"{user_id}_{ts}_music.{ext}"
 
+        try:
+            async with httpx.AsyncClient(
+                headers=COMMON_HEADERS,
+                cookies=cookies,
+                follow_redirects=True,
+                timeout=30.0,
+            ) as client:
+                await self._stream_to_file(client, audio_url, filepath)
+            size_mb = filepath.stat().st_size / (1024 * 1024)
+            self._add_usage(user_id, size_mb)
+            logger.info("Photo-post music downloaded — %.2f MB", size_mb)
+            return {"type": "audio", "filepath": str(filepath), "size_mb": size_mb}
+        except Exception:
+            self.cleanup(str(filepath))
+            raise
+
+    # ── Photo & Carousel (Photos, Videos, or Mixed) download ──────────────────
+
+    async def download_media_items(
+        self,
+        url: str,
+        user_id: int,
+        cookies_file: Optional[str] = None,
+        media_items: Optional[list] = None,
+        quality: str = "hd",
+    ) -> list[dict]:
+        """
+        Download single photo, multi-photo carousel, multi-video carousel, or mixed carousel.
+
+        Returns a list of dicts:
+          [{"type": "photo" | "video", "filepath": str, "size_mb": float}, ...]
+        """
+        active_cookies = cookies_file or self.cookies_file
+        ts = int(time.time())
+        results: list[dict] = []
+
+        # Path A: Pre-extracted direct URLs (from Instagram photo/carousel fallback)
+        if media_items:
+            cookies = load_netscape_cookies(active_cookies)
+            async with httpx.AsyncClient(
+                headers=COMMON_HEADERS,
+                cookies=cookies,
+                follow_redirects=True,
+                timeout=45.0,
+            ) as client:
+                for i, item in enumerate(media_items, start=1):
+                    item_url = item.get("url")
+                    item_type = item.get("type", "photo")
+                    ext = item.get("ext") or ("mp4" if item_type == "video" else "jpg")
+                    if not item_url:
+                        continue
+
+                    filepath = self.downloads_dir / f"{user_id}_{ts}_{i:02d}.{ext}"
+                    try:
+                        await self._stream_to_file(client, item_url, filepath)
+                        size_mb = filepath.stat().st_size / (1024 * 1024)
+                        self._add_usage(user_id, size_mb)
+                        results.append({
+                            "type": item_type,
+                            "filepath": str(filepath),
+                            "size_mb": size_mb,
+                        })
+                        logger.info(
+                            "Media %d/%d (%s) downloaded — %.2f MB",
+                            i, len(media_items), item_type, size_mb,
+                        )
+                    except Exception as exc:
+                        logger.error("Failed to download %s %d: %s", item_type, i, exc)
+                        self.cleanup(str(filepath))
+
+            if not results:
+                raise FileNotFoundError("No media items could be downloaded from this post.")
+            return results
+
+        # Path B: Extract entries via yt-dlp (skip_download=True) and download each item by type
         ydl_opts = {
             "quiet": True,
             "no_warnings": True,
             "skip_download": True,
             "socket_timeout": 20,
-            "http_headers": _COMMON_HEADERS,
+            "http_headers": COMMON_HEADERS,
         }
-        if cookies_file and os.path.isfile(cookies_file):
-            ydl_opts["cookiefile"] = cookies_file
+        if active_cookies and os.path.isfile(active_cookies) and os.path.getsize(active_cookies) > 0:
+            ydl_opts["cookiefile"] = active_cookies
 
-        loop = asyncio.get_running_loop()
+        main_loop = asyncio.get_running_loop()
 
         def _extract():
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 return ydl.extract_info(url, download=False)
 
-        info = await loop.run_in_executor(None, _extract)
-
-        if info.get("_type") == "playlist":
-            entries = [e for e in (info.get("entries") or []) if e]
-        else:
-            entries = [info]
+        info = await main_loop.run_in_executor(None, _extract)
+        entries = [e for e in (info.get("entries") or []) if e] if info.get("_type") == "playlist" else [info]
         if not entries:
             raise ValueError("No media entries found for this URL.")
 
-        results: list = []
-        self._active[user_id] = True
-        try:
-            async with httpx.AsyncClient(
-                headers=_COMMON_HEADERS, follow_redirects=True, timeout=60.0
-            ) as client:
-                for i, entry in enumerate(entries, 1):
-                    if user_id in self._cancelled:
-                        raise yt_dlp.utils.DownloadCancelled("Download cancelled by user.")
+        cookies = load_netscape_cookies(active_cookies)
+        profile = QUALITY_PROFILES.get(quality, QUALITY_PROFILES["hd"])
 
-                    kind, media_url, ext = _pick_media(entry)
-                    if not media_url:
-                        logger.warning("Entry %d/%d: no %s URL found, skipping",
-                                       i, len(entries), kind)
+        async with httpx.AsyncClient(
+            headers=COMMON_HEADERS,
+            cookies=cookies,
+            follow_redirects=True,
+            timeout=45.0,
+        ) as client:
+            for i, entry in enumerate(entries, start=1):
+                if MetadataHandler._is_entry_video(entry):
+                    item_res = await self._download_carousel_video_entry(
+                        entry=entry,
+                        fallback_url=url,
+                        index=i,
+                        user_id=user_id,
+                        ts=ts,
+                        profile=profile,
+                        cookies_file=active_cookies,
+                        main_loop=main_loop,
+                    )
+                    if item_res:
+                        results.append(item_res)
+                else:
+                    img_url, ext = _best_image_url(entry)
+                    if not img_url:
+                        logger.warning("No image URL found for entry %d — skipping.", i)
                         continue
-
-                    path = self.downloads_dir / f"{user_id}_{ts}_{i:02d}.{ext}"
-                    ok = False
-                    for attempt in (1, 2, 3):
-                        try:
-                            async with client.stream("GET", media_url) as resp:
-                                resp.raise_for_status()
-                                with open(path, "wb") as fh:
-                                    async for chunk in resp.aiter_bytes():
-                                        fh.write(chunk)
-                            ok = True
-                            break
-                        except Exception as exc:
-                            logger.warning("Entry %d (%s) attempt %d failed: %s",
-                                           i, kind, attempt, exc)
-                            await asyncio.sleep(1.5 * attempt)
-                    if not ok:
-                        self.cleanup(str(path))
-                        continue
-
-                    size_mb = path.stat().st_size / (1024 * 1024)
-                    self._add_usage(user_id, size_mb)
-                    results.append({"kind": kind, "filepath": str(path), "size_mb": size_mb})
-                    logger.info("Entry %d/%d (%s) downloaded - %.2f MB",
-                                i, len(entries), kind, size_mb)
-        except BaseException:
-            self.cleanup_list(results)
-            raise
-        finally:
-            self._active.pop(user_id, None)
-            self._cancelled.discard(user_id)
+                    filepath = self.downloads_dir / f"{user_id}_{ts}_{i:02d}.{ext}"
+                    try:
+                        await self._stream_to_file(client, img_url, filepath)
+                        size_mb = filepath.stat().st_size / (1024 * 1024)
+                        self._add_usage(user_id, size_mb)
+                        results.append({
+                            "type": "photo",
+                            "filepath": str(filepath),
+                            "size_mb": size_mb,
+                        })
+                        logger.info("Image %d/%d downloaded — %.2f MB", i, len(entries), size_mb)
+                    except Exception as exc:
+                        logger.error("Failed to download image %d: %s", i, exc)
+                        self.cleanup(str(filepath))
 
         if not results:
             raise FileNotFoundError(
                 "No media could be downloaded from this post. "
-                "If it needs login, the Instagram cookies may be missing or expired."
+                "If it's a private account or login-gated post, verify Instagram cookies."
             )
+
         return results
 
-    # Backwards-compatible alias (old name)
-    async def download_image(self, url: str, user_id: int, cookies_file: str) -> list:
-        return await self.download_carousel(url, user_id, cookies_file)
+    async def download_image(
+        self,
+        url: str,
+        user_id: int,
+        cookies_file: Optional[str] = None,
+        media_items: Optional[list] = None,
+    ) -> list[dict]:
+        """Backward-compatible wrapper around download_media_items for photo posts."""
+        return await self.download_media_items(
+            url=url,
+            user_id=user_id,
+            cookies_file=cookies_file,
+            media_items=media_items,
+        )
 
-    # ── Cleanup ───────────────────────────────────────────────────────────────
+    async def _download_carousel_video_entry(
+        self,
+        entry: dict,
+        fallback_url: str,
+        index: int,
+        user_id: int,
+        ts: int,
+        profile: dict,
+        cookies_file: Optional[str],
+        main_loop: asyncio.AbstractEventLoop,
+    ) -> Optional[dict]:
+        """Download a single video item inside a carousel with a unique indexed filename."""
+        entry_url = entry.get("webpage_url") or entry.get("url") or fallback_url
+        prefix = f"{user_id}_{ts}_{index:02d}"
+        out_path = self.downloads_dir / f"{prefix}.%(ext)s"
+
+        ydl_opts = {
+            "format": profile["format"],
+            "outtmpl": str(out_path),
+            "merge_output_format": "mp4",
+            "quiet": True,
+            "no_warnings": True,
+            "playlist_items": str(index),
+            "socket_timeout": 30,
+            "retries": 3,
+            "http_headers": COMMON_HEADERS,
+        }
+        if cookies_file and os.path.isfile(cookies_file) and os.path.getsize(cookies_file) > 0:
+            ydl_opts["cookiefile"] = cookies_file
+
+        def _run():
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ydl.download([entry_url])
+
+        try:
+            await main_loop.run_in_executor(None, _run)
+            filepath = self._find_by_prefix(self.downloads_dir, prefix)
+            if not filepath:
+                logger.warning("Carousel video %d did not produce an output file.", index)
+                return None
+            size_mb = os.path.getsize(filepath) / (1024 * 1024)
+            self._add_usage(user_id, size_mb)
+            logger.info("Carousel video %d downloaded — %.2f MB", index, size_mb)
+            return {"type": "video", "filepath": filepath, "size_mb": size_mb}
+        except Exception as exc:
+            logger.error("Failed to download carousel video %d: %s", index, exc)
+            return None
+
+    @staticmethod
+    async def _stream_to_file(client: httpx.AsyncClient, url: str, dest: Path) -> None:
+        """Stream an HTTP response to disk to avoid holding large files in memory."""
+        async with client.stream("GET", url) as resp:
+            resp.raise_for_status()
+            with open(dest, "wb") as f:
+                async for chunk in resp.aiter_bytes(chunk_size=65536):
+                    f.write(chunk)
+
+    # ── Shared helpers ────────────────────────────────────────────────────────
 
     @staticmethod
     def _safe_progress(
@@ -406,7 +584,7 @@ class DownloadHandler:
         if filepath and os.path.isfile(filepath):
             try:
                 os.remove(filepath)
-                logger.info("Cleaned up %s", filepath)
+                logger.info("Cleaned up %s", os.path.basename(filepath))
             except Exception as exc:
                 logger.warning("Cleanup failed for %s: %s", filepath, exc)
 
@@ -414,60 +592,26 @@ class DownloadHandler:
         for r in results:
             self.cleanup(r.get("filepath"))
 
-    def _cleanup_prefix(self, uid: int, ts: int) -> None:
-        prefix = f"{uid}_{ts}"
-        for f in self.downloads_dir.iterdir():
-            if f.is_file() and f.name.startswith(prefix):
-                self.cleanup(str(f))
-
-    def purge_stale(self, max_age_s: int = 3600) -> None:
-        """Delete leftover temp downloads older than max_age_s (never touches cookies/usage)."""
-        now = time.time()
-        try:
-            for f in self.downloads_dir.iterdir():
-                if not f.is_file() or not _TEMP_NAME_RE.match(f.name):
-                    continue
-                if now - f.stat().st_mtime > max_age_s:
-                    self.cleanup(str(f))
-        except Exception as exc:
-            logger.warning("purge_stale failed: %s", exc)
-
     # ── Internal ──────────────────────────────────────────────────────────────
 
-    def _resolve_ffmpeg(self) -> Optional[str]:
-        """
-        Return a directory containing an 'ffmpeg' executable for yt-dlp,
-        or None to use the system PATH. Falls back to the imageio-ffmpeg binary.
-        """
-        if shutil.which("ffmpeg"):
-            return None
-        try:
-            import imageio_ffmpeg
-            exe = imageio_ffmpeg.get_ffmpeg_exe()
-        except Exception as exc:
-            logger.warning("No system ffmpeg and imageio-ffmpeg unavailable: %s", exc)
-            return None
-        try:
-            bin_dir = self.downloads_dir / ".bin"
-            bin_dir.mkdir(exist_ok=True)
-            link = bin_dir / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
-            if not link.exists():
-                try:
-                    link.symlink_to(exe)
-                except OSError:
-                    shutil.copyfile(exe, link)
-                os.chmod(link, 0o755)
-            logger.info("Using bundled ffmpeg from imageio-ffmpeg")
-            return str(bin_dir)
-        except Exception as exc:
-            logger.warning("Could not set up bundled ffmpeg: %s", exc)
-            return None
-
-    def _find_file(self, directory: Path, uid: int, ts: int) -> Optional[str]:
-        prefix = f"{uid}_{ts}"
+    @staticmethod
+    def _find_by_prefix(directory: Path, prefix: str) -> Optional[str]:
         for f in directory.iterdir():
-            if (f.is_file() and f.name.startswith(prefix)
-                    and not f.name.endswith((".part", ".ytdl"))):
+            if f.is_file() and (f.stem == prefix or f.name.startswith(prefix + ".")):
+                return str(f)
+        return None
+
+    def _find_file(self, directory: Path, uid: int, ts: int, ext: str) -> Optional[str]:
+        prefix = f"{uid}_{ts}"
+        found = self._find_by_prefix(directory, prefix)
+        if found:
+            return found
+        for f in sorted(
+            directory.glob(f"*.{ext}"),
+            key=lambda x: x.stat().st_mtime,
+            reverse=True,
+        ):
+            if str(uid) in f.name:
                 return str(f)
         return None
 
@@ -485,7 +629,7 @@ class DownloadHandler:
     def _load_usage(self) -> None:
         if self._usage_file.exists():
             try:
-                with open(self._usage_file) as f:
+                with open(self._usage_file, encoding="utf-8") as f:
                     raw = json.load(f)
                 self._usage = {int(k): v for k, v in raw.items()}
                 logger.info("Loaded usage data for %d users.", len(self._usage))
@@ -494,7 +638,7 @@ class DownloadHandler:
 
     def _save_usage(self) -> None:
         try:
-            with open(self._usage_file, "w") as f:
+            with open(self._usage_file, "w", encoding="utf-8") as f:
                 json.dump(self._usage, f, indent=2)
         except Exception as exc:
             logger.warning("Could not save usage file: %s", exc)
