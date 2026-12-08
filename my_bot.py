@@ -1,5 +1,5 @@
 """
-bot.py — Instagram & Twitter/X Media Downloader Telegram Bot (python-telegram-bot v22)
+my_bot.py — Instagram & Twitter/X Media Downloader Telegram Bot (python-telegram-bot v22)
 Supports Reels, Single Photos, Carousels (Photos & Mixed), and Photo-Post Background Music.
 """
 
