@@ -1,74 +1,152 @@
 """
-metadata_handler.py — Fetch and format video/photo metadata (Instagram + Twitter/X)
+metadata_handler.py — Fetch and format video/photo/carousel metadata (Instagram + Twitter/X)
+Includes Instagram photo-post background music extraction.
 """
 
+import asyncio
+import html
+import json
+import logging
 import os
 import re
-import html
-import asyncio
-import logging
 from datetime import datetime
+from http.cookiejar import MozillaCookieJar
 from typing import Optional
 
+import httpx
 import yt_dlp
 
 logger = logging.getLogger(__name__)
 
-# Supported Instagram URL patterns
+# Supported Instagram URL patterns (Reels, Posts, IGTV, Share links, Profile-prefixed, Mobile)
 INSTAGRAM_PATTERNS = [
-    r"https?://(www\.)?instagram\.com/(reel|reels|p|tv|share)/[\w\-]+/?",
-    r"https?://(www\.)?instagram\.com/[\w\.]+/(reel|p|tv)/[\w\-]+/?",
-    r"https?://instagr\.am/(reel|p|tv|share)/[\w\-]+/?",
+    r"https?://(?:www\.|m\.)?instagram\.com/(?:[\w.]+/)?(?:reel|reels|p|tv)/[\w\-]+/?(?:\?[^\s]*)?",
+    r"https?://(?:www\.|m\.)?instagram\.com/share/(?:(?:reel|p|tv)/)?[\w\-]+/?(?:\?[^\s]*)?",
+    r"https?://instagr\.am/(?:reel|reels|p|tv|share)/[\w\-]+/?(?:\?[^\s]*)?",
 ]
 
 # Supported Twitter / X URL patterns
 TWITTER_PATTERNS = [
-    r"https?://(www\.)?(twitter|x)\.com/\w+/status/\d+",
-    r"https?://(www\.)?(twitter|x)\.com/i/status/\d+",
+    r"https?://(?:www\.|mobile\.)?(?:twitter|x)\.com/\w+/status/\d+(?:\?[^\s]*)?",
+    r"https?://(?:www\.|mobile\.)?(?:twitter|x)\.com/i/status/\d+(?:\?[^\s]*)?",
     r"https?://t\.co/[\w]+",
 ]
 
 IMAGE_EXTS = {"jpg", "jpeg", "png", "webp", "gif"}
-VIDEO_EXTS = {"mp4", "webm", "mov", "m4v", "mkv"}
+
+COMMON_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+IG_WEB_APP_ID = "936619743392459"
 
 
-def is_video_entry(entry: dict) -> bool:
+def load_netscape_cookies(cookies_file: Optional[str]) -> httpx.Cookies:
     """
-    Decide whether a yt-dlp info entry is a video (vs. a photo).
-
-    Instagram formats don't always carry vcodec info, so several signals are
-    checked: codec fields, video-like extensions, entry extension, duration.
+    Parse a Netscape-format cookies.txt file into an httpx.Cookies jar.
+    Never logs cookie values.
     """
-    for f in entry.get("formats") or []:
-        if (f.get("vcodec") or "none") not in ("none", ""):
-            return True
-        if (f.get("ext") or "").lower() in VIDEO_EXTS:
-            return True
-    if (entry.get("ext") or "").lower() in VIDEO_EXTS:
-        return True
-    if entry.get("duration"):
-        return True
-    return False
+    jar = httpx.Cookies()
+    if not cookies_file or not os.path.isfile(cookies_file):
+        return jar
+
+    try:
+        mozilla_jar = MozillaCookieJar(cookies_file)
+        mozilla_jar.load(ignore_discard=True, ignore_expires=True)
+        for cookie in mozilla_jar:
+            jar.set(cookie.name, cookie.value, domain=cookie.domain, path=cookie.path)
+        return jar
+    except Exception:
+        try:
+            with open(cookies_file, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    parts = line.split("\t")
+                    if len(parts) >= 7:
+                        domain, _, path, _, _, name, value = parts[:7]
+                        jar.set(name, value, domain=domain, path=path)
+        except Exception as exc:
+            logger.warning("Could not parse cookie file for HTTP client: %s", type(exc).__name__)
+    return jar
+
+
+def classify_error(exc: Exception) -> str:
+    """
+    Convert raw yt-dlp / HTTP / Telegram exceptions into clear, user-friendly messages.
+    """
+    msg = str(exc).lower()
+
+    if any(k in msg for k in (
+        "empty media response",
+        "login required",
+        "use --cookies",
+        "cookies-from-browser",
+        "not logged in",
+        "challenge_required",
+        "checkpoint_required",
+        "authentication",
+    )):
+        return (
+            "🔐 Instagram requires login to access this post, or the bot's Instagram cookies have expired.\n"
+            "Please refresh the Instagram cookies on the server and try again."
+        )
+
+    if any(k in msg for k in (
+        "private",
+        "restricted",
+        "only available to followers",
+        "not available",
+        "does not exist",
+        "page isn't available",
+        "404",
+    )):
+        return (
+            "🔒 This post is unavailable. It may belong to a private account, "
+            "be age-restricted, or have been deleted."
+        )
+
+    if any(k in msg for k in ("429", "rate limit", "too many requests", "please wait a few minutes")):
+        return (
+            "⏳ Instagram temporarily rate-limited requests. "
+            "Please wait a few minutes and try again."
+        )
+
+    if any(k in msg for k in ("timed out", "timeout", "connection reset", "temporary failure in name resolution")):
+        return "🌐 Network timeout while contacting the platform. Please try again in a moment."
+
+    if "unsupported url" in msg or "invalid url" in msg:
+        return "⚠️ That link doesn't look like a supported Instagram or Twitter/X post."
+
+    if "no video" in msg or "no media" in msg:
+        return "⚠️ No downloadable photo or video could be found in this post."
+
+    return "❌ Could not process this post right now. Please check the link or try again later."
 
 
 class MetadataHandler:
-    """Validates Instagram/Twitter URLs and fetches video/photo metadata via yt-dlp."""
-
-    # ── URL helpers ───────────────────────────────────────────────────────────
+    """Validates Instagram/Twitter URLs and fetches video/photo/carousel/music metadata."""
 
     def extract_url(self, text: str) -> Optional[str]:
-        """Return the first supported URL found in the text (or None)."""
+        """Extract the first supported Instagram or Twitter/X URL from message text."""
         for pattern in INSTAGRAM_PATTERNS + TWITTER_PATTERNS:
-            m = re.search(pattern, text)
-            if m:
-                return m.group(0)
+            match = re.search(pattern, text)
+            if match:
+                return match.group(0)
         return None
 
     def is_instagram_url(self, text: str) -> bool:
-        return any(re.search(p, text) for p in INSTAGRAM_PATTERNS)
+        return any(re.search(pattern, text) for pattern in INSTAGRAM_PATTERNS)
 
     def is_twitter_url(self, text: str) -> bool:
-        return any(re.search(p, text) for p in TWITTER_PATTERNS)
+        return any(re.search(pattern, text) for pattern in TWITTER_PATTERNS)
 
     def is_supported_url(self, text: str) -> bool:
         return self.is_instagram_url(text) or self.is_twitter_url(text)
@@ -80,29 +158,25 @@ class MetadataHandler:
             return "twitter"
         return "unknown"
 
-    # ── Metadata ──────────────────────────────────────────────────────────────
-
     async def fetch_metadata(self, url: str, cookies_file: Optional[str] = None) -> dict:
         """
         Fetch metadata for an Instagram or Twitter/X URL.
-        Works for videos, single photos, and carousels.
-        Returns a normalised dict — check meta['is_photo'] / meta['is_carousel'].
+        Works for Reels/videos, single photos, photo carousels, mixed carousels,
+        and background music attached to Instagram photo posts.
         """
         ydl_opts = {
             "quiet": True,
             "no_warnings": True,
             "skip_download": True,
             "socket_timeout": 20,
-            "http_headers": {
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/124.0.0.0 Safari/537.36"
-                )
-            },
+            "http_headers": COMMON_HEADERS,
         }
-        if cookies_file and os.path.isfile(cookies_file):
+
+        if cookies_file and os.path.isfile(cookies_file) and os.path.getsize(cookies_file) > 0:
             ydl_opts["cookiefile"] = cookies_file
+            logger.debug("Using cookie file for metadata extraction: %s", os.path.basename(cookies_file))
+        elif self.is_instagram_url(url):
+            logger.warning("Extracting Instagram metadata without cookies; login-gated posts may fail.")
 
         loop = asyncio.get_running_loop()
 
@@ -110,20 +184,345 @@ class MetadataHandler:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 return ydl.extract_info(url, download=False)
 
-        info = await loop.run_in_executor(None, _extract)
-        return self._normalise(info)
+        try:
+            info = await loop.run_in_executor(None, _extract)
+            meta = self._normalise(info)
+            # Best-effort check for attached background song on Instagram photo/carousel posts
+            if (
+                self.is_instagram_url(url)
+                and meta.get("media_type") in ("photo", "carousel")
+                and not meta.get("music")
+            ):
+                meta["music"] = await self.fetch_instagram_music(url, cookies_file)
+            return meta
+        except Exception as exc:
+            err_lower = str(exc).lower()
+            # yt-dlp raises "There is no video in this post" on pure Instagram photo posts/carousels
+            if self.is_instagram_url(url) and any(
+                phrase in err_lower
+                for phrase in ("there is no video in this post", "no video formats found")
+            ):
+                logger.info("yt-dlp reported no video for Instagram post; attempting photo/carousel fallback.")
+                return await self._fetch_instagram_photo_fallback(url, cookies_file)
+            raise
 
-    # ── Private ───────────────────────────────────────────────────────────────
+    # ── Instagram photo / carousel / music extraction ─────────────────────────
+
+    async def fetch_instagram_music(
+        self, url: str, cookies_file: Optional[str] = None
+    ) -> Optional[dict]:
+        """
+        Best-effort lookup for background music attached to an Instagram photo/carousel post.
+        Never raises — returns None if no music is attached or Instagram doesn't expose it.
+        """
+        shortcode = self._extract_instagram_shortcode(url)
+        if not shortcode:
+            return None
+
+        cookies = load_netscape_cookies(cookies_file)
+        csrf_token = cookies.get("csrftoken") or ""
+        headers = {
+            **COMMON_HEADERS,
+            "X-IG-App-ID": IG_WEB_APP_ID,
+            "Referer": "https://www.instagram.com/",
+        }
+        if csrf_token:
+            headers["X-CSRFToken"] = csrf_token
+
+        try:
+            async with httpx.AsyncClient(
+                headers=headers,
+                cookies=cookies,
+                follow_redirects=True,
+                timeout=10.0,
+            ) as client:
+                resp = await client.get(f"https://www.instagram.com/p/{shortcode}/?__a=1&__d=dis")
+                if resp.status_code == 200 and "application/json" in resp.headers.get("content-type", ""):
+                    payload = resp.json()
+                    items = payload.get("items")
+                    if isinstance(items, list) and items:
+                        return self._extract_instagram_music(items[0])
+        except Exception as exc:
+            logger.debug("Optional Instagram music lookup skipped: %s", type(exc).__name__)
+        return None
+
+    async def _fetch_instagram_photo_fallback(
+        self, url: str, cookies_file: Optional[str] = None
+    ) -> dict:
+        """
+        Authenticated httpx fallback for Instagram photo posts, carousels, and attached songs
+        when yt-dlp refuses a post with "There is no video in this post".
+        """
+        shortcode = self._extract_instagram_shortcode(url)
+        cookies = load_netscape_cookies(cookies_file)
+        csrf_token = cookies.get("csrftoken") or ""
+
+        headers = {
+            **COMMON_HEADERS,
+            "X-IG-App-ID": IG_WEB_APP_ID,
+            "Referer": "https://www.instagram.com/",
+        }
+        if csrf_token:
+            headers["X-CSRFToken"] = csrf_token
+
+        async with httpx.AsyncClient(
+            headers=headers,
+            cookies=cookies,
+            follow_redirects=True,
+            timeout=20.0,
+        ) as client:
+            # 1. Try Instagram JSON endpoint (?__a=1&__d=dis) when shortcode is known
+            if shortcode:
+                api_url = f"https://www.instagram.com/p/{shortcode}/?__a=1&__d=dis"
+                try:
+                    resp = await client.get(api_url)
+                    if resp.status_code == 200 and "application/json" in resp.headers.get("content-type", ""):
+                        payload = resp.json()
+                        parsed = self._parse_instagram_json_payload(payload, url)
+                        if parsed and parsed.get("media_items"):
+                            return parsed
+                except Exception as exc:
+                    logger.debug("Instagram JSON fallback did not succeed: %s", type(exc).__name__)
+
+            # 2. Fall back to fetching the post HTML page and parsing embedded JSON / og:image
+            resp = await client.get(url)
+            if resp.status_code == 429:
+                raise RuntimeError("Instagram rate limit (429)")
+            if resp.status_code in (401, 403):
+                raise RuntimeError("Instagram login required")
+            resp.raise_for_status()
+
+            page_text = resp.text
+            if "accounts/login" in str(resp.url).lower():
+                raise RuntimeError("Instagram login required — cookies may be missing or expired.")
+
+            parsed_html = self._parse_instagram_html(page_text, url)
+            if parsed_html and parsed_html.get("media_items"):
+                return parsed_html
+
+        raise ValueError("No media items could be extracted from this Instagram post.")
+
+    @staticmethod
+    def _extract_instagram_shortcode(url: str) -> Optional[str]:
+        match = re.search(r"instagram\.com/(?:[\w.]+/)?(?:p|reel|reels|tv)/([\w\-]+)", url)
+        return match.group(1) if match else None
+
+    @staticmethod
+    def _extract_instagram_music(item: dict) -> Optional[dict]:
+        """
+        Extract attached background music / song metadata and direct audio URL from an
+        Instagram v1 media item (supports both licensed music_info and original_sound_info).
+        """
+        if not isinstance(item, dict):
+            return None
+
+        for container_key in ("music_metadata", "clips_metadata"):
+            container = item.get(container_key)
+            if not isinstance(container, dict):
+                continue
+
+            # Licensed / library music track
+            music_info = container.get("music_info") or {}
+            asset = music_info.get("music_asset_info") or {}
+            audio_url = asset.get("progressive_download_url") or asset.get("fast_start_progressive_download_url")
+            if audio_url:
+                duration_ms = asset.get("duration_in_ms") or 0
+                artist = (
+                    asset.get("display_artist")
+                    or (asset.get("ig_artist") or {}).get("username")
+                    or "Unknown Artist"
+                )
+                return {
+                    "url": audio_url,
+                    "title": asset.get("title") or "Instagram Audio",
+                    "artist": artist,
+                    "duration": int(duration_ms // 1000) if duration_ms else None,
+                    "ext": "m4a",
+                }
+
+            # Original audio attached to a post
+            orig = container.get("original_sound_info") or {}
+            orig_url = orig.get("progressive_download_url")
+            if orig_url:
+                duration_ms = orig.get("duration_in_ms") or 0
+                artist = (orig.get("ig_artist") or {}).get("username") or "Original Audio"
+                return {
+                    "url": orig_url,
+                    "title": orig.get("original_audio_title") or "Original Audio",
+                    "artist": artist,
+                    "duration": int(duration_ms // 1000) if duration_ms else None,
+                    "ext": "m4a",
+                }
+
+        return None
+
+    def _parse_instagram_json_payload(self, payload: dict, url: str) -> Optional[dict]:
+        """Parse Instagram's ?__a=1&__d=dis JSON structure (v1 items or GraphQL shortcode_media)."""
+        media_items = []
+        title = "Instagram Post"
+        uploader = "unknown"
+        like_count = None
+        music = None
+
+        # Format A: items[] (modern IG web API)
+        items = payload.get("items")
+        if isinstance(items, list) and items:
+            item = items[0]
+            user = item.get("user") or {}
+            uploader = user.get("username") or uploader
+            caption_obj = item.get("caption") or {}
+            if isinstance(caption_obj, dict) and caption_obj.get("text"):
+                title = caption_obj["text"]
+            like_count = item.get("like_count")
+            music = self._extract_instagram_music(item)
+
+            carousel = item.get("carousel_media")
+            if isinstance(carousel, list) and carousel:
+                for child in carousel:
+                    extracted = self._extract_v1_media_item(child)
+                    if extracted:
+                        media_items.append(extracted)
+            else:
+                extracted = self._extract_v1_media_item(item)
+                if extracted:
+                    media_items.append(extracted)
+
+        # Format B: graphql.shortcode_media
+        if not media_items:
+            sm = (payload.get("graphql") or {}).get("shortcode_media") or payload.get("shortcode_media")
+            if isinstance(sm, dict):
+                uploader = (sm.get("owner") or {}).get("username") or uploader
+                edges = ((sm.get("edge_media_to_caption") or {}).get("edges")) or []
+                if edges:
+                    title = (edges[0].get("node") or {}).get("text") or title
+                like_count = (sm.get("edge_media_preview_like") or {}).get("count")
+
+                sidecar = ((sm.get("edge_sidecar_to_children") or {}).get("edges")) or []
+                if sidecar:
+                    for edge in sidecar:
+                        node = edge.get("node") or {}
+                        if node.get("is_video") and node.get("video_url"):
+                            media_items.append({"type": "video", "url": node["video_url"], "ext": "mp4"})
+                        elif node.get("display_url"):
+                            media_items.append({"type": "photo", "url": node["display_url"], "ext": "jpg"})
+                else:
+                    if sm.get("is_video") and sm.get("video_url"):
+                        media_items.append({"type": "video", "url": sm["video_url"], "ext": "mp4"})
+                    elif sm.get("display_url"):
+                        media_items.append({"type": "photo", "url": sm["display_url"], "ext": "jpg"})
+
+        if not media_items:
+            return None
+
+        return self._build_fallback_meta(media_items, title, uploader, like_count, url, music=music)
+
+    @staticmethod
+    def _extract_v1_media_item(node: dict) -> Optional[dict]:
+        """Extract best photo or video URL from an Instagram v1 media node."""
+        video_versions = node.get("video_versions") or []
+        if video_versions:
+            best_vid = max(video_versions, key=lambda v: (v.get("width") or 0) * (v.get("height") or 0))
+            if best_vid.get("url"):
+                return {"type": "video", "url": best_vid["url"], "ext": "mp4"}
+
+        candidates = (node.get("image_versions2") or {}).get("candidates") or []
+        if candidates:
+            best_img = max(candidates, key=lambda c: (c.get("width") or 0) * (c.get("height") or 0))
+            if best_img.get("url"):
+                return {"type": "photo", "url": best_img["url"], "ext": "jpg"}
+        return None
+
+    def _parse_instagram_html(self, page_text: str, url: str) -> Optional[dict]:
+        """Parse og:image / og:title or embedded JSON from Instagram HTML as last-resort fallback."""
+        media_items = []
+        title = "Instagram Photo"
+        uploader = "unknown"
+
+        title_match = re.search(r'<meta\s+property="og:title"\s+content="([^"]+)"', page_text)
+        if title_match:
+            raw_title = html.unescape(title_match.group(1))
+            title = raw_title
+            user_match = re.search(r"(@?[\w.]+)\s+on Instagram", raw_title)
+            if user_match:
+                uploader = user_match.group(1).lstrip("@")
+
+        sidecar_match = re.search(r'"edge_sidecar_to_children"\s*:\s*(\{"edges"\s*:\s*\[.*?\]\})', page_text)
+        if sidecar_match:
+            try:
+                sidecar_data = json.loads(sidecar_match.group(1))
+                for edge in sidecar_data.get("edges") or []:
+                    node = edge.get("node") or {}
+                    if node.get("is_video") and node.get("video_url"):
+                        media_items.append({"type": "video", "url": node["video_url"], "ext": "mp4"})
+                    elif node.get("display_url"):
+                        media_items.append({"type": "photo", "url": node["display_url"], "ext": "jpg"})
+            except Exception:
+                pass
+
+        if not media_items:
+            img_match = re.search(r'<meta\s+property="og:image"\s+content="([^"]+)"', page_text)
+            if img_match:
+                img_url = html.unescape(img_match.group(1))
+                media_items.append({"type": "photo", "url": img_url, "ext": "jpg"})
+
+        if not media_items:
+            return None
+
+        return self._build_fallback_meta(media_items, title, uploader, None, url, music=None)
+
+    def _build_fallback_meta(
+        self,
+        media_items: list,
+        title: str,
+        uploader: str,
+        like_count: Optional[int],
+        url: str,
+        music: Optional[dict] = None,
+    ) -> dict:
+        photo_count = sum(1 for m in media_items if m["type"] == "photo")
+        video_count = sum(1 for m in media_items if m["type"] == "video")
+        total = len(media_items)
+        is_carousel = total > 1
+        is_mixed = photo_count > 0 and video_count > 0
+        is_photo = photo_count > 0 and video_count == 0
+
+        if is_carousel:
+            media_type = "carousel"
+        elif is_photo:
+            media_type = "photo"
+        else:
+            media_type = "video"
+
+        return {
+            "title": self._clean_title(title),
+            "uploader": uploader,
+            "uploader_id": uploader,
+            "duration": 0,
+            "duration_str": "0:00",
+            "thumbnail": media_items[0]["url"] if media_items else "",
+            "like_count": like_count,
+            "view_count": None,
+            "comment_count": None,
+            "upload_date": "",
+            "webpage_url": url,
+            "formats": [],
+            "media_type": media_type,
+            "is_photo": is_photo,
+            "is_carousel": is_carousel,
+            "is_mixed": is_mixed,
+            "photo_count": photo_count,
+            "video_count": video_count,
+            "total_items": total,
+            "media_items": media_items,
+            "music": music,
+        }
+
+    # ── Normalisation ─────────────────────────────────────────────────────────
 
     def _normalise(self, info: dict) -> dict:
-        """Convert raw yt-dlp info dict into a clean summary."""
+        """Convert raw yt-dlp info dict into a clean, unified summary."""
         duration = info.get("duration", 0) or 0
-        is_photo, photo_count = self._detect_photo(info)
-
-        if info.get("_type") == "playlist":
-            item_count = len([e for e in (info.get("entries") or []) if e])
-        else:
-            item_count = 1
+        media_info = self._classify_media(info)
 
         return {
             "title": self._clean_title(info.get("title") or info.get("description") or "Media"),
@@ -138,36 +537,106 @@ class MetadataHandler:
             "upload_date": self._fmt_date(info.get("upload_date") or ""),
             "webpage_url": info.get("webpage_url") or "",
             "formats": self._summarise_formats(info.get("formats") or []),
-            # Photo / carousel fields
-            "is_photo": is_photo,
-            "photo_count": photo_count,
-            "item_count": item_count,
-            "is_carousel": info.get("_type") == "playlist" and item_count > 1,
+            "media_type": media_info["media_type"],
+            "is_photo": media_info["is_photo"],
+            "is_carousel": media_info["is_carousel"],
+            "is_mixed": media_info["is_mixed"],
+            "photo_count": media_info["photo_count"],
+            "video_count": media_info["video_count"],
+            "total_items": media_info["total_items"],
+            "media_items": [],
+            "music": None,
         }
 
-    @staticmethod
-    def _detect_photo(info: dict) -> tuple:
-        """
-        Detect whether this post contains photos.
-        Returns (is_photo: bool, photo_count: int).
+    @classmethod
+    def _is_entry_video(cls, entry: dict) -> bool:
+        """Determine whether a single yt-dlp info entry contains a real video stream."""
+        formats = entry.get("formats") or []
+        if formats:
+            has_video = any(
+                f.get("vcodec", "none") not in ("none", None, "")
+                and (f.get("ext") or "").lower() not in IMAGE_EXTS
+                for f in formats
+            )
+            if has_video:
+                return True
+            has_image = any((f.get("ext") or "").lower() in IMAGE_EXTS for f in formats)
+            if has_image:
+                return False
 
-        Handles single photos, carousels (photos or mixed), Twitter multi-image tweets.
+        ext = (entry.get("ext") or "").lower()
+        if ext in IMAGE_EXTS:
+            return False
+        return bool(entry.get("duration")) or ext in {"mp4", "mov", "webm", "m4v"}
+
+    @classmethod
+    def _classify_media(cls, info: dict) -> dict:
+        """
+        Classify a yt-dlp info dict into:
+          - media_type: 'video' | 'photo' | 'carousel'
+          - counts for photos and videos
         """
         if info.get("_type") == "playlist":
             entries = [e for e in (info.get("entries") or []) if e]
-            image_entries = [e for e in entries if not is_video_entry(e)]
-            if image_entries:
-                return True, len(image_entries)
-            return False, 0
+            photo_count = 0
+            video_count = 0
+            for entry in entries:
+                if cls._is_entry_video(entry):
+                    video_count += 1
+                else:
+                    photo_count += 1
 
-        if not is_video_entry(info):
-            ext = (info.get("ext") or "").lower()
-            formats = info.get("formats") or []
-            if ext in IMAGE_EXTS or any(
-                (f.get("ext") or "").lower() in IMAGE_EXTS for f in formats
-            ):
-                return True, 1
-        return False, 0
+            total = photo_count + video_count
+            if total > 1:
+                return {
+                    "media_type": "carousel",
+                    "is_photo": photo_count > 0 and video_count == 0,
+                    "is_carousel": True,
+                    "is_mixed": photo_count > 0 and video_count > 0,
+                    "photo_count": photo_count,
+                    "video_count": video_count,
+                    "total_items": total,
+                }
+            if photo_count == 1:
+                return {
+                    "media_type": "photo",
+                    "is_photo": True,
+                    "is_carousel": False,
+                    "is_mixed": False,
+                    "photo_count": 1,
+                    "video_count": 0,
+                    "total_items": 1,
+                }
+            return {
+                "media_type": "video",
+                "is_photo": False,
+                "is_carousel": False,
+                "is_mixed": False,
+                "photo_count": 0,
+                "video_count": max(video_count, 1),
+                "total_items": max(total, 1),
+            }
+
+        if not cls._is_entry_video(info):
+            return {
+                "media_type": "photo",
+                "is_photo": True,
+                "is_carousel": False,
+                "is_mixed": False,
+                "photo_count": 1,
+                "video_count": 0,
+                "total_items": 1,
+            }
+
+        return {
+            "media_type": "video",
+            "is_photo": False,
+            "is_carousel": False,
+            "is_mixed": False,
+            "photo_count": 0,
+            "video_count": 1,
+            "total_items": 1,
+        }
 
     @staticmethod
     def _clean_title(title: str, max_len: int = 80) -> str:
@@ -208,54 +677,65 @@ class MetadataHandler:
                 })
         return out
 
-    # ── Message formatters (all user-controlled text is HTML-escaped) ─────────
+    # ── Message formatters (HTML-escaped) ─────────────────────────────────────
 
     @staticmethod
     def format_meta_message(meta: dict, used_mb: float, max_mb: float) -> str:
-        """Build the HTML caption shown above the quality keyboard (video flow)."""
-        lines = [
-            f"🎬 <b>{html.escape(meta['title'])}</b>",
-            f"👤  @{html.escape(str(meta['uploader']))}",
-        ]
-        if meta["duration"]:
-            lines.append(f"⏱  Duration: <code>{meta['duration_str']}</code>")
-        if meta["upload_date"]:
-            lines.append(f"📅  Uploaded: {meta['upload_date']}")
-        if meta["view_count"] is not None:
-            lines.append(f"👁  Views: {meta['view_count']:,}")
-        if meta["like_count"] is not None:
-            lines.append(f"❤️  Likes: {meta['like_count']:,}")
-        remaining = max(0, max_mb - used_mb)
+        """Build the HTML caption shown above the quality keyboard (single video flow)."""
+        title = html.escape(meta.get("title") or "Video")
+        uploader = html.escape(meta.get("uploader") or "unknown")
+        lines = [f"🎬 <b>{title}</b>", f"👤 @{uploader}"]
+        if meta.get("duration"):
+            lines.append(f"⏱ Duration: <code>{meta['duration_str']}</code>")
+        if meta.get("upload_date"):
+            lines.append(f"📅 Uploaded: {html.escape(meta['upload_date'])}")
+        if meta.get("view_count") is not None:
+            lines.append(f"👁 Views: {meta['view_count']:,}")
+        if meta.get("like_count") is not None:
+            lines.append(f"❤️ Likes: {meta['like_count']:,}")
+        remaining = max(0.0, max_mb - used_mb)
         lines += [
             "",
-            f"📊  Daily quota: <b>{used_mb:.1f} / {max_mb} MB</b>  (left: {remaining:.1f} MB)",
+            f"📊 Daily quota: <b>{used_mb:.1f} / {max_mb} MB</b> (left: {remaining:.1f} MB)",
             "",
-            "🎚  <b>Choose quality:</b>",
+            "🎚 <b>Choose quality:</b>",
         ]
         return "\n".join(lines)
 
     @staticmethod
     def format_photo_message(meta: dict, used_mb: float, max_mb: float) -> str:
-        """Build the HTML status text shown while downloading photos / carousels."""
-        if meta.get("is_carousel"):
-            n = meta.get("item_count", 1)
-            label = f"Carousel with {n} items"
-        else:
-            label = "1 photo"
+        """Build the HTML caption shown while downloading single photo, carousel, and song."""
+        title = html.escape(meta.get("title") or "Media")
+        uploader = html.escape(meta.get("uploader") or "unknown")
+        photos = meta.get("photo_count", 0)
+        videos = meta.get("video_count", 0)
+
+        parts = []
+        if photos:
+            parts.append(f"{photos} photo{'s' if photos != 1 else ''}")
+        if videos:
+            parts.append(f"{videos} video{'s' if videos != 1 else ''}")
+        summary = " + ".join(parts) if parts else "1 photo"
+
         lines = [
-            f"🖼  <b>{html.escape(meta['title'])}</b>",
-            f"👤  @{html.escape(str(meta['uploader']))}",
-            f"📸  {label} detected",
+            f"🖼 <b>{title}</b>",
+            f"👤 @{uploader}",
+            f"📸 {summary} detected",
         ]
-        if meta["upload_date"]:
-            lines.append(f"📅  Uploaded: {meta['upload_date']}")
-        if meta["like_count"] is not None:
-            lines.append(f"❤️  Likes: {meta['like_count']:,}")
-        remaining = max(0, max_mb - used_mb)
+        music = meta.get("music")
+        if music and music.get("url"):
+            song_title = html.escape(music.get("title") or "Instagram Audio")
+            song_artist = html.escape(music.get("artist") or "Unknown Artist")
+            lines.append(f"🎵 Song: <b>{song_title}</b> — {song_artist}")
+        if meta.get("upload_date"):
+            lines.append(f"📅 Uploaded: {html.escape(meta['upload_date'])}")
+        if meta.get("like_count") is not None:
+            lines.append(f"❤️ Likes: {meta['like_count']:,}")
+        remaining = max(0.0, max_mb - used_mb)
         lines += [
             "",
-            f"📊  Daily quota: <b>{used_mb:.1f} / {max_mb} MB</b>  (left: {remaining:.1f} MB)",
+            f"📊 Daily quota: <b>{used_mb:.1f} / {max_mb} MB</b> (left: {remaining:.1f} MB)",
             "",
-            "⏳  Downloading…",
+            "⏳ Downloading media…",
         ]
         return "\n".join(lines)
